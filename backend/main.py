@@ -1034,9 +1034,9 @@ async def api_strategy_events(strategy_id: str, request: Request):
 
 
 @app.post("/parse-strategy")
-async def parse_strategy(body: ParseStrategyRequest):
+async def parse_strategy(body: ParseStrategyRequest, request: Request):
     """Parse legs and ConfigParams from strategy code for the Change Submission form."""
-    return _parse_submission(body.code)
+    return await _parse_submission(body.code, auth_header=request.headers.get("Authorization", ""))
 
 
 @app.post("/resubmit-strategy")
@@ -1349,21 +1349,24 @@ async def purge_strategy(sid: str, body: PurgeStrategyRequest, request: Request)
 
 
 @app.post("/run-strategy")
-async def run_strategy(request: RunStrategyRequest):
+async def run_strategy(body: RunStrategyRequest, request: Request):
     """
     Accepts a trader intent (and optional pre-loaded strategy code) and streams
     SSE events as Claude autonomously executes the strategy lifecycle via MCP tools.
     """
+    auth_header = request.headers.get("Authorization", "")
+
     async def event_stream():
         try:
             async for event in run_strategy_workflow(
-                intent=request.intent,
-                strategy_name=request.strategy_name,
-                existing_code=request.existing_code,
-                workflow_mode=request.workflow_mode,
-                generate_model=request.generate_model,
-                validate_model=request.validate_model,
-                monitor_model=request.monitor_model,
+                intent=body.intent,
+                strategy_name=body.strategy_name,
+                existing_code=body.existing_code,
+                workflow_mode=body.workflow_mode,
+                generate_model=body.generate_model,
+                validate_model=body.validate_model,
+                monitor_model=body.monitor_model,
+                auth_header=auth_header,
             ):
                 yield f"data: {json.dumps(event)}\n\n"
         except Exception as exc:

@@ -33,6 +33,15 @@ load_dotenv(override=True)
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 OPENAI_API_KEY    = os.getenv("OPENAI_API_KEY", "")
 ORCHESTRATOR_URL   = os.getenv("ORCHESTRATOR_URL",   "http://localhost:8000")
+# Same env var main.py uses for the real /strategies/publish call — this module
+# reuses it rather than introducing a second name for the same server.
+STRATEGY_SERVER_URL = os.getenv("STRATEGY_SERVER_URL", "http://localhost:8001")
+# Mirrors main.py's STRATEGY_SERVER_PUBLISH_PATH: STRATEGY_SERVER_URL's base path
+# already ends in /strategies for the real deployment (API Gateway base path
+# mapping) but not for local dev (bare host:port) — same env var, different
+# suffix needed depending on which. Override in .env; do not hardcode either
+# variant here.
+STRATEGY_SERVER_PREVIEW_PATH = os.getenv("STRATEGY_SERVER_PREVIEW_PATH", "/strategies/preview")
 
 # ─── Static capability manifest (replaces MCP tool discovery) ────────────────
 STUDIO_TOOLS = [
@@ -476,15 +485,39 @@ def _patch_generation_scaffold(code: str, issues: list[str]) -> str:
     return code
 
 
-def _extract_metadata(code: str, intent: str = "") -> dict:
+async def _preview_objective(code: str, auth_header: str = "") -> str | None:
+    """
+    Resolve a strategy's declared 'objective' via strategy_server's
+    POST /strategies/preview — the same Validator-backed extraction
+    publish_strategy itself uses, not a locally re-implemented parser. This
+    used to be a regex (`objective\\s*=\\s*StrategyObjective\\.(\\w+)`) that
+    silently defaulted to "SIGNAL_DRIVEN" whenever it didn't match
+    (including for every annotated `objective: StrategyObjective = ...`
+    declaration) — a specific, plausible-looking wrong answer with no signal
+    it was a guess. Returns None, honestly, when the value can't be
+    resolved (network failure, invalid strategy, etc.) rather than
+    fabricating one — callers must treat None as "not yet known," not
+    "assume SIGNAL_DRIVEN."
+    """
+    url = f"{STRATEGY_SERVER_URL.rstrip('/')}{STRATEGY_SERVER_PREVIEW_PATH}"
+    headers = {"Authorization": auth_header} if auth_header else {}
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.post(url, json={"code": code}, headers=headers)
+        if response.status_code != 200:
+            return None
+        return response.json().get("objective")
+    except Exception:
+        return None
+
+
+async def _extract_metadata(code: str, intent: str = "", auth_header: str = "") -> dict:
     """Extract class name, objective, symbol, legs, and safety constraints."""
     # Class name
     m = re.search(r'class\s+(\w+)\s*\(LumitecBaseStrategy\)', code)
     class_name = m.group(1) if m else "UnknownStrategy"
 
-    # Objective
-    m = re.search(r'objective\s*=\s*StrategyObjective\.(\w+)', code)
-    objective = m.group(1) if m else "SIGNAL_DRIVEN"
+    objective = await _preview_objective(code, auth_header=auth_header)
 
     # Constraints from ConfigParams defaults
     constraints: dict[str, float] = {}
@@ -540,13 +573,13 @@ def _extract_metadata(code: str, intent: str = "") -> dict:
     }
 
 
-def _parse_submission(code: str) -> dict:
+async def _parse_submission(code: str, auth_header: str = "") -> dict:
     """
     Parse the submission schema from strategy code:
     - legs: from leg_schema (with symbol placeholder per leg)
     - params: ConfigParams fields with name, type, and current default value
     """
-    metadata = _extract_metadata(code)
+    metadata = await _extract_metadata(code, auth_header=auth_header)
 
     # Parse ConfigParams fields
     params: list[dict] = []
@@ -1217,6 +1250,30 @@ async def _phase_submit(
         yield {"type": "_submit_done", "success": False, "strategy_id": None}
         return
 
+    if not metadata.get("objective"):
+        gate_content = (
+            "Could not resolve this strategy's objective — the strategy_server "
+            "preview call failed or returned no objective. Check strategy_server "
+            "connectivity before retrying; the orchestrator rejects a submission "
+            "with no resolved objective."
+        )
+        yield {
+            "type": "tool_result",
+            "id": "submit_gate",
+            "name": "validate_strategy",
+            "content": gate_content,
+            "duration_ms": 0,
+            "turn": turn,
+            "failed": True,
+        }
+        yield {
+            "type": "text_delta",
+            "delta": f"\n**Cannot submit — {gate_content}**",
+            "turn": turn,
+        }
+        yield {"type": "_submit_done", "success": False, "strategy_id": None}
+        return
+
     class_name = metadata["class_name"]
     strategy_id = f"{class_name}-{uid8}-{account_id}"
     headers = {"Authorization": auth_header} if auth_header else {}
@@ -1247,7 +1304,7 @@ async def _phase_submit(
             "account_id": account_id,
             "trader_id": trader_id,
             "supervisor_id": supervisor_id,
-            "objective": metadata.get("objective", "SIGNAL_DRIVEN"),
+            "objective": metadata["objective"],
             "code": code,
             "correlation_id": f"studio-submit-{uid8}-{attempt}",
             "duration_minutes": 10,
@@ -1438,6 +1495,7 @@ async def run_strategy_workflow(
     validate_model: str | None = None,
     monitor_model: str | None = None,
     validation_profile: str = "prod",
+    auth_header: str = "",
 ) -> AsyncIterator[dict]:
     """
     Main entry point. Yields SSE-ready dicts.
@@ -1531,7 +1589,7 @@ async def run_strategy_workflow(
                 yield {"type": "error", "message": "Failed to repair missing strategy scaffold"}
                 return
 
-        metadata = _extract_metadata(code, intent)
+        metadata = await _extract_metadata(code, intent, auth_header=auth_header)
 
         # ── Phase 2: Validate + fix ────────────────────────────────
         validated = False
@@ -1586,7 +1644,7 @@ async def run_strategy_workflow(
         # we never silently infer them. Parse the code here and hand the
         # defaults to the frontend so the user can review/edit before submit.
         params_turn = (reasoning_turn + 1) if workflow_mode == "full" else (summary_turn + 1)
-        parsed = _parse_submission(code)
+        parsed = await _parse_submission(code, auth_header=auth_header)
         yield {
             "type": "params_ready",
             "code": code,
@@ -1641,7 +1699,7 @@ async def run_resubmit_workflow(
     uid8 = uuid.uuid4().hex[:8]
 
     try:
-        metadata = _extract_metadata(code)
+        metadata = await _extract_metadata(code, auth_header=auth_header)
         metadata["legs"] = legs  # user-supplied legs override extracted ones
 
         local_errors = _check_market_data_lifecycle(code)
