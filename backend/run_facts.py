@@ -93,40 +93,48 @@ def _position_warnings(metrics: dict, ended: bool) -> list[dict]:
     if not ended:
         return []  # an open position is normal while a strategy is running
     position = metrics["position"]
-    last, legs = position["last_recorded_net_qty"], position["net_qty_at_terminal_event"]
+    latest, legs = position["latest_net_qty"], position["net_qty_at_terminal_event"]
     from_fills = _fills_net(metrics)
+    by_symbol = latest["value"] if _ok(latest) else None
     result = []
 
-    by_symbol = last["value"] if _ok(last) else from_fills
     if by_symbol is None:
-        if metrics["fills"]["events"]["value"] or (_ok(legs) and any(legs["value"].values())):
-            result.append(_warn("position_unknown", "Final position can't be confirmed", _why(last)))
+        if (metrics["fills"]["events"]["value"] or _ok(position["last_position_update_net_qty"])
+                or (_ok(legs) and any(legs["value"].values()))):
+            result.append(_warn("position_unknown", "Final position can't be confirmed", _why(latest)))
     else:
-        source = "position updates" if _ok(last) else "recorded fills"
         for symbol, qty in sorted(by_symbol.items()):
             if qty:
                 result.append(_warn(
-                    "open_position", f"Last recorded {symbol} position: {_position(qty)}",
-                    f"Based on {source}. Studio doesn't save events after the run ends, so it can't show "
+                    "open_position", f"Position at end of run, {symbol}: {_position(qty)}",
+                    f"Based on {latest['source']}. Studio doesn't save events after the run ends, so it can't show "
                     "whether this was closed later. Check the supervisor."))
 
-    if _ok(legs):
-        open_legs = {leg: qty for leg, qty in legs["value"].items() if qty}
+    confirmed = mismatch = False
+    if _ok(legs) and by_symbol is not None:
         # Legs can only be compared with symbols when there's exactly one of each.
-        comparable = by_symbol is not None and len(by_symbol) == 1 and len(legs["value"]) == 1
-        mismatch = comparable and next(iter(by_symbol.values())) != next(iter(legs["value"].values()))
-        if mismatch or (open_legs and by_symbol is not None and not any(by_symbol.values())):
+        if len(by_symbol) == 1 and len(legs["value"]) == 1:
+            confirmed = next(iter(by_symbol.values())) == next(iter(legs["value"].values()))
+            mismatch = not confirmed
+        else:
+            confirmed = not any(by_symbol.values()) and not any(legs["value"].values())
+            mismatch = any(by_symbol.values()) != any(legs["value"].values())
+        if mismatch:
             result.append(_warn(
                 "position_mismatch", "Position records don't agree",
-                f"By symbol: {_by_key(by_symbol, _position)}. "
+                f"By symbol: {_by_key(by_symbol, _position)} ({latest['source']}). "
                 f"By leg, in the final event: {_by_key(legs['value'], _position)}. Check the supervisor."))
-    if _ok(last) and from_fills is not None:
-        symbols = set(last["value"]) | set(from_fills)
-        if any(last["value"].get(s, 0) != from_fills.get(s, 0) for s in symbols):
+    if by_symbol is not None and latest["fills_without_newer_update"] and not confirmed and not mismatch:
+        result.append(_warn(
+            "position_unconfirmed", "Final position isn't confirmed",
+            f"{_by_key(by_symbol, _position)}, based on {latest['source']}. "
+            "The final event can't confirm this. Check the supervisor."))
+    if by_symbol is not None and from_fills is not None:
+        if any(by_symbol.get(s, 0) != from_fills.get(s, 0) for s in set(by_symbol) | set(from_fills)):
             result.append(_warn(
-                "position_vs_fills", "Position updates and fills don't agree",
-                f"Position updates: {_by_key(last['value'], _position)}. "
-                f"Net of recorded fills: {_by_key(from_fills, _position)}. "
+                "position_vs_fills", "Position and fills don't agree",
+                f"Position: {_by_key(by_symbol, _position)} ({latest['source']}). "
+                f"Net of all recorded fills: {_by_key(from_fills, _position)}. "
                 "Some events may be missing, or the position may include earlier trades."))
 
     is_open = bool(by_symbol and any(by_symbol.values())) or (_ok(legs) and any(legs["value"].values()))
@@ -209,8 +217,18 @@ def _facts(metrics: dict, termination_type: str, rate_limit: float | None) -> li
     add("Run", "Events saved", {"value": metrics["events"]["count"]})
 
     position = metrics["position"]
-    add("Position", "Last recorded", position["last_recorded_net_qty"], lambda v: _by_key(v, _position),
-        "By symbol; may not be the final position")
+    latest = position["latest_net_qty"]
+    add("Position", "At end of run" if _ok(ending) else "Latest", latest, lambda v: _by_key(v, _position),
+        f"From {latest['source']}" if _ok(latest) else "")
+    update = position["last_position_update_net_qty"]
+    stale = {}
+    if _ok(latest) and _ok(update):
+        stale = {s: n for s, n in latest["fills_without_newer_update"].items() if s in update["value"]}
+    if stale:
+        note = "Out of date: " + _by_key(stale, lambda n: f"{n} newer fill(s) saved")
+    else:
+        note = "No newer fills saved" if _ok(latest) and _ok(update) else ""
+    add("Position", "Last position update", update, lambda v: _by_key(v, _position), note)
     add("Position", "In the final event", position["net_qty_at_terminal_event"],
         lambda v: _by_key(v, _position), "By leg")
     net = _fills_net(metrics)

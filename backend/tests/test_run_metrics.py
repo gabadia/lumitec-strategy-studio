@@ -138,7 +138,7 @@ def test_prices_and_positions_are_kept_per_symbol():
     by = m["fills"]["by_symbol"]["value"]
     assert (by["AAPL"]["buy_avg_price"], by["AAPL"]["net_qty_from_fills"]) == (103.0, 30.0)
     assert (by["XYZ"]["buy_avg_price"], by["XYZ"]["net_qty_from_fills"]) == (None, -5.0)
-    assert m["position"]["last_recorded_net_qty"]["value"] == {"AAPL": 30.0, "XYZ": -5.0}
+    assert m["position"]["latest_net_qty"]["value"] == {"AAPL": 30.0, "XYZ": -5.0}
 
 
 def test_unknown_fill_side_is_not_guessed():
@@ -179,7 +179,7 @@ def test_empty_run():
     m = _metrics()
     assert m["fills"]["events"]["value"] == 0 and m["events"]["last_event_id"] is None
     for metric in (m["ending"], m["pnl"]["last_realized"], m["average_slippage"], m["bar_events"],
-                   m["position"]["last_recorded_net_qty"], m["position"]["time_in_position_s"],
+                   m["position"]["latest_net_qty"], m["position"]["time_in_position_s"],
                    m["event_stream"]["receipt_gaps"], m["event_stream"]["seq_out_of_order"],
                    m["reasoning"]["decide"], m["observe_decide_act_latency"], m["fills"]["by_symbol"]):
         assert _unavailable(metric)

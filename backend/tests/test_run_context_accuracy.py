@@ -149,3 +149,69 @@ def test_a_column_named_error_is_not_a_failed_query(make_run):
 def test_tool_description_uses_real_event_names():
     assert "order.fill" in main._QUERY_TOOL_DESC and "truncated" in main._QUERY_TOOL_DESC
     assert "order_filled" not in main._QUERY_TOOL_DESC
+
+
+@pytest.mark.parametrize("sql,expected", [
+    ("SELECT COUNT(*) n FROM events WHERE event_type='position.update'", 1),
+    ("SELECT COUNT(*) n FROM events WHERE event_type IN ('strategy.update', 'order.fill')", 2),
+    ("SELECT replace(event_type, '.', '_') n FROM events WHERE id=1", "order_fill"),
+    ("SELECT 'create insert delete drop pragma attach' n", "create insert delete drop pragma attach"),
+    ("WITH t AS (SELECT id FROM events) SELECT COUNT(*) n FROM t", 3),
+    ("SELECT COUNT(*) n FROM (SELECT id FROM events) x JOIN events e ON e.id = x.id", 3),
+    ("SELECT MAX(r) n FROM (SELECT ROW_NUMBER() OVER (ORDER BY id) r FROM events)", 3),
+    ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5) SELECT MAX(x) n FROM c", 5),
+    ("SELECT j.value n FROM events, json_each(events.raw, '$.list') j WHERE events.id=1 LIMIT 1", 7),
+    ("SELECT value n FROM meta WHERE key='strategy_id'", SID),
+    ("SELECT COUNT(*) n FROM EVENTS", 3),
+    ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5) SELECT COUNT(*) n FROM c", 5),
+])
+def test_normal_read_queries_work(make_run, sql, expected):
+    make_run([("order.fill", {"list": [7]}), ("position.update", {}), ("strategy.update", {})])
+    assert _query(sql).get("rows") == [{"n": expected}], _query(sql)
+
+
+@pytest.mark.parametrize("sql", [
+    "DELETE FROM events", "UPDATE events SET raw='x'", "INSERT INTO meta VALUES ('a','b')",
+    "REPLACE INTO meta VALUES ('strategy_id','b')", "DROP TABLE events", "ALTER TABLE events RENAME TO x",
+    "CREATE TABLE x(a)", "CREATE TEMP TABLE x(a)", "PRAGMA writable_schema=1", "PRAGMA table_info(events)",
+    "SELECT * FROM pragma_table_info('events')", "SELECT * FROM sqlite_master",
+    "SELECT COUNT(*) FROM sqlite_master", "SELECT COUNT(*) FROM SQLITE_SCHEMA",
+    "SELECT COUNT(*) FROM pragma_table_info('events')", "SELECT load_extension('x')",
+    "VACUUM", "VACUUM INTO '{tmp}/copy.db'", "ATTACH DATABASE '{tmp}/other.db' AS o", "BEGIN IMMEDIATE",
+    "WITH t AS (SELECT 1) DELETE FROM events", "SELECT 1; DELETE FROM events", "DELETE FROM events RETURNING id",
+])
+def test_changes_other_tables_and_files_are_blocked(make_run, tmp_path, sql):
+    make_run([("order.fill", {})])
+    before = main._db_path(SID).read_bytes()
+    files = sorted(p.name for p in tmp_path.iterdir())
+    result = _query(sql.replace("{tmp}", str(tmp_path)))
+    assert set(result) == {"error"}, result
+    assert main._db_path(SID).read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == files
+
+
+def test_query_errors_explain_the_problem(make_run):
+    make_run([])
+    assert "events and meta tables only" in _query("DELETE FROM events")["error"]
+    assert "no such column: nope" in _query("SELECT nope FROM events")["error"]
+    for sql in ("", None, 5):
+        assert "sql value is missing" in _query(sql)["error"]
+    assert set(_query("-- nothing")) == {"error"}
+
+
+def test_slow_and_oversized_queries_are_stopped(make_run, monkeypatch):
+    make_run([])
+    monkeypatch.setattr(main, "_QUERY_TIMEOUT_S", 0.1)
+    slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT COUNT(*) FROM c"
+    assert "longer than" in _query(slow)["error"]
+    assert set(_query("SELECT zeroblob(100000000)")) == {"error"}
+
+
+def test_binary_results_can_still_be_sent_to_the_model(make_run):
+    make_run([])
+    assert json.dumps(_query("SELECT x'00ff' b")["rows"]) == '[{"b": "<binary>"}]'
+
+
+def test_strategy_id_cannot_reach_other_files(make_run):
+    make_run([])
+    assert asyncio.run(main._exec_events_query("../other", "SELECT 1")) == {"error": "Invalid strategy_id"}

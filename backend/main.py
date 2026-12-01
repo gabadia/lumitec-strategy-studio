@@ -29,11 +29,13 @@ Run DB layout (under RUNS_DIR):
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import os
 import re
+import sqlite3
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -148,12 +150,6 @@ _ANALYSIS_PROMPTS: dict[str, dict] = {
 _ID_RE = re.compile(r'^[A-Za-z0-9_\-]{1,64}$')
 _NAME_RE = re.compile(r'^[A-Za-z0-9_]{1,128}$')
 
-# SQL safety: block any statement that mutates or inspects the schema
-_SQL_WRITE_RE = re.compile(
-    r'\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|REPLACE|TRUNCATE|ATTACH|DETACH|PRAGMA)\b',
-    re.IGNORECASE,
-)
-
 # Tool definition reused by Anthropic and OpenAI paths
 _QUERY_TOOL_DESC = (
     "Run a read-only SQL SELECT against this strategy's execution event database.\n"
@@ -166,7 +162,7 @@ _QUERY_TOOL_DESC = (
     "strategy.reasoning.act. The Run Orientation lists every type in this run; use those exact names.\n"
     "Returns {rows, row_count, truncated}. At most 200 rows are returned; truncated=true means "
     "more rows matched, so never treat those rows as complete: aggregate in SQL or narrow the query. "
-    "A failed query returns {error}."
+    "A failed query returns {error}. Fix the cause before trying again; don't repeat a failing query."
 )
 _QUERY_TOOL_SCHEMA: dict = {
     "type": "object",
@@ -501,30 +497,73 @@ def _format_orientation_summary(ctx: dict) -> str:
 
 
 _QUERY_ROW_LIMIT = 200
+_QUERY_TIMEOUT_S = 2.0            # below the relay's 5 s lock wait, so a query can't cost it an event
+_QUERY_MAX_VALUE_BYTES = 5_000_000
+_QUERY_TABLES = {"events", "meta", "json_each", "json_tree"}
+
+
+def _authorize_query(action, arg1, arg2, _db, _trigger) -> int:
+    """SQLite calls this for each thing a statement does, so a word like
+    "update" inside text can't be mistaken for an UPDATE statement."""
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_READ:
+        table = (arg1 or "").lower()  # spelled as in the query, so EVENTS is possible
+        # An empty column name means rows are only counted; the "table" can then
+        # be a WITH name. Internal tables stay blocked.
+        if table in _QUERY_TABLES or (not arg2 and not table.startswith(("sqlite_", "pragma_"))):
+            return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION and arg2 != "load_extension":
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def _run_events_query(db_file: Path, sql: str) -> dict:
+    deadline = time.monotonic() + _QUERY_TIMEOUT_S
+    db = None
+    try:
+        # Two separate protections: a read-only connection and the authorizer.
+        db = sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0, isolation_level=None)
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _QUERY_MAX_VALUE_BYTES)
+        db.set_authorizer(_authorize_query)
+        db.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
+        db.row_factory = sqlite3.Row
+        cur = db.execute(sql)
+        if cur.description is None:
+            return {"error": "Write one SELECT statement that returns rows."}
+        # One extra row tells a cut-off result from an exactly full one.
+        fetched = cur.fetchmany(_QUERY_ROW_LIMIT + 1)
+        rows = [
+            {k: "<binary>" if isinstance(row[k], bytes) else row[k] for k in row.keys()}
+            for row in fetched[:_QUERY_ROW_LIMIT]
+        ]
+        return {"rows": rows, "row_count": len(rows), "truncated": len(fetched) > _QUERY_ROW_LIMIT}
+    except (sqlite3.Error, ValueError, OverflowError) as exc:
+        message = str(exc)
+        if "not authorized" in message or "prohibited" in message:
+            return {"error": "Not allowed: use one SELECT on the events and meta tables only. "
+                             "Changes, PRAGMA, ATTACH and other tables are blocked. "
+                             f"(SQLite: {message})"}
+        if "interrupted" in message:
+            return {"error": f"The query took longer than {_QUERY_TIMEOUT_S:g} s and was stopped. "
+                             "Filter by event_type or combine rows."}
+        return {"error": f"SQLite error: {message}"}
+    finally:
+        if db is not None:
+            db.close()
 
 
 async def _exec_events_query(strategy_id: str, sql: str) -> dict:
-    """Execute a read-only SELECT against the strategy's run DB.
+    """Run one read-only SELECT against the strategy's run DB.
     Returns {"rows", "row_count", "truncated"}, or {"error"} if it failed."""
-    if _SQL_WRITE_RE.search(sql):
-        return {"error": "Only SELECT queries are permitted"}
+    if not _ID_RE.match(strategy_id):
+        return {"error": "Invalid strategy_id"}
+    if not isinstance(sql, str) or not sql.strip():
+        return {"error": "The sql value is missing. Write one SELECT statement."}
     db_file = _db_path(strategy_id)
     if not db_file.exists():
         return {"error": f"No run database for strategy_id '{strategy_id}'"}
-    try:
-        async with aiosqlite.connect(db_file) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(sql) as cur:
-                # One extra row tells a cut-off result from an exactly full one.
-                fetched = list(await cur.fetchmany(_QUERY_ROW_LIMIT + 1))
-                rows = [dict(row) for row in fetched[:_QUERY_ROW_LIMIT]]
-                return {
-                    "rows": rows,
-                    "row_count": len(rows),
-                    "truncated": len(fetched) > _QUERY_ROW_LIMIT,
-                }
-    except Exception as exc:
-        return {"error": str(exc)}
+    return await asyncio.to_thread(_run_events_query, db_file, sql)
 
 
 # The last model call is always the answer; these mean it hit a length limit
@@ -536,6 +575,25 @@ _CUT_OFF_WARNING = (
 )
 
 
+# Each failed query still costs a model call, so stop once they keep failing.
+_MAX_FAILED_QUERIES_IN_A_ROW = 4
+_ROUND_LIMIT_PROMPT = (
+    "You've reached the query limit. Based on everything you've learned so far, write your final "
+    "analysis now — do not call any more tools. Keep it brief enough to finish, put the conclusion "
+    "first, and list anything you couldn't check."
+)
+_FAILED_QUERIES_PROMPT = (
+    "Several queries in a row failed, so no more queries are available. Write your final analysis now "
+    "using only the Computed Metrics and the query results you already have — do not call any more tools. "
+    "Don't guess. Keep it brief enough to finish, put the conclusion first, and list what you couldn't "
+    "check because queries failed."
+)
+_FAILED_QUERIES_NOTICE = (
+    "\n\n*[Several queries in a row failed. Answering with the data already available, "
+    "so some checks may be missing.]*\n\n"
+)
+
+
 def _new_analysis_stats() -> dict:
     """Counters for one /analyze-execution call. Numbers only — never prompt
     text, code, SQL, query results, or tokens/credentials."""
@@ -544,6 +602,8 @@ def _new_analysis_stats() -> dict:
         "query_rounds": 0,
         "queries": 0,
         "query_errors": 0,
+        "query_errors_in_a_row": 0,
+        "stopped_on_query_errors": False,
         "truncated_results": 0,
         "hit_round_limit": False,
         "input_tokens": 0,           # excludes cache reads/writes
@@ -580,6 +640,9 @@ def _record_query(stats: dict, result: dict) -> None:
     stats["queries"] += 1
     if "error" in result:
         stats["query_errors"] += 1
+        stats["query_errors_in_a_row"] += 1
+    else:
+        stats["query_errors_in_a_row"] = 0
     if result.get("truncated"):
         stats["truncated_results"] += 1
 
@@ -609,6 +672,7 @@ async def _stream_with_query_tool(
     if stats is None:
         stats = _new_analysis_stats()
     provider = _provider(model)
+    final_prompt: str | None = None  # set when we have to end the query loop ourselves
 
     if provider == "anthropic":
         tool_def = {
@@ -667,12 +731,17 @@ async def _stream_with_query_tool(
                     "content": json.dumps(result),
                 })
             messages.append({"role": "user", "content": tool_results})
+            if stats["query_errors_in_a_row"] >= _MAX_FAILED_QUERIES_IN_A_ROW:
+                stats["stopped_on_query_errors"] = True
+                final_prompt = _FAILED_QUERIES_PROMPT
+                yield _FAILED_QUERIES_NOTICE
+                break
         else:
             stats["hit_round_limit"] = True
-            messages.append({
-                "role": "user",
-                "content": "You've reached the query limit. Based on everything you've learned so far, write your final analysis now — do not call any more tools.",
-            })
+            final_prompt = _ROUND_LIMIT_PROMPT
+
+        if final_prompt:
+            messages.append({"role": "user", "content": final_prompt})
             final_resp = await _anthropic.messages.create(
                 model=model,
                 max_tokens=8192,
@@ -746,12 +815,17 @@ async def _stream_with_query_tool(
                     "tool_call_id": tc.id,
                     "content": json.dumps(result),
                 })
+            if stats["query_errors_in_a_row"] >= _MAX_FAILED_QUERIES_IN_A_ROW:
+                stats["stopped_on_query_errors"] = True
+                final_prompt = _FAILED_QUERIES_PROMPT
+                yield _FAILED_QUERIES_NOTICE
+                break
         else:
             stats["hit_round_limit"] = True
-            messages_oa.append({
-                "role": "user",
-                "content": "You've reached the query limit. Based on everything you've learned so far, write your final analysis now — do not call any more tools.",
-            })
+            final_prompt = _ROUND_LIMIT_PROMPT
+
+        if final_prompt:
+            messages_oa.append({"role": "user", "content": final_prompt})
             final_resp_oa = await _openai.chat.completions.create(
                 model=model,
                 max_tokens=8192,
@@ -1593,6 +1667,8 @@ async def analyze_execution(body: AnalyzeExecutionRequest):
         "You are a trading strategy analyst with direct database access to the strategy's execution log.\n"
         "The Computed Metrics below were calculated in code from every saved event. Use them as given: "
         "don't recalculate or re-query them. Respect each metric's source and sample size (n).\n"
+        "For the position, use position.latest_net_qty. last_position_update_net_qty can be out of date, "
+        "and neither shows what happened after the run ended.\n"
         "Where a metric is not_available, say so and give its reason. Never replace it with 0, an estimate "
         "or a guess. It's fine to leave a requested item unanswered when the data doesn't exist.\n"
         "If a question needs detail the metrics don't cover, use query_events to run SQL SELECT queries. "

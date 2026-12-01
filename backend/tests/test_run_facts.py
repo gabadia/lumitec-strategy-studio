@@ -298,3 +298,87 @@ def test_route_requires_login_and_a_valid_known_run(client):
     assert client.get(f"/strategies/{SID}/run-facts").status_code == 401
     assert client.get("/strategies/Missing-1/run-facts", headers=auth).status_code == 404
     assert client.get("/strategies/bad.id/run-facts", headers=auth).status_code == 400
+
+
+# ── Position updates that are older than a fill (2026-12-01 SPY run) ─────
+
+FLAT_LEGS = {"leg_details": [{"leg_id": "A", "net_qty": 0.0}]}
+SPY = [
+    _new("BUY"), _fill("BUY", 10), _position(100.0, 10),
+    _new("SELL", side=2.0), _fill("SELL", 20, qty=50.0, side=2.0), _position(50.0, 20),
+    _fill("SELL", 30, qty=50.0, side=2.0),  # the run ended before this fill's update was saved
+]
+POSITION_CODES = {"open_position", "position_mismatch", "position_vs_fills", "position_unconfirmed",
+                  "position_unknown", "pnl_excludes_open_position"}
+
+
+def _fact(result, label):
+    return next(f for f in result["facts"] if f["label"] == label)
+
+
+def test_out_of_date_update_gives_no_false_position_warnings():
+    pnl = _ev("strategy.update", 31, realized_pnl=502.29, unrealized_pnl=0.0)
+    result = _build(*SPY, pnl, _stop(40, **FLAT_LEGS))
+    assert not POSITION_CODES & set(_codes(result))
+    assert "0 (flat)" in _fact(result, "At end of run")["value"]
+    update = _fact(result, "Last position update")
+    assert "+50 (long)" in update["value"] and "Out of date: AAPL: 1 newer fill(s)" in update["note"]
+
+
+def test_out_of_date_update_still_warns_when_the_final_event_disagrees_or_is_missing():
+    wrong = {"leg_details": [{"leg_id": "A", "net_qty": 50.0}]}
+    assert "position_mismatch" in _codes(_build(*SPY, _stop(40, **wrong)))
+    assert "position_unconfirmed" in _codes(_build(*SPY, _stop(40)))
+
+
+def test_newer_fill_that_opens_a_position_is_flagged():
+    legs = {"leg_details": [{"leg_id": "A", "net_qty": -100.0}]}
+    result = _build(
+        _new("A"), _fill("A", 10), _position(100.0, 10), _new("B", side=2.0), _fill("B", 20, side=2.0),
+        _position(0.0, 20), _new("C", side=2.0), _fill("C", 30, side=2.0), _stop(40, **legs))
+    assert "-100 (short)" in _find(result, "open_position")["title"]
+
+
+def test_update_saved_late_is_still_recognized_as_out_of_date():
+    # Saved after the last fill, but its ts_event shows it belongs to an earlier one.
+    late = [*SPY[:5], SPY[6], SPY[5], _stop(40, **FLAT_LEGS)]
+    assert not POSITION_CODES & set(_codes(_build(*late)))
+
+
+def test_missing_second_update_of_a_flip_is_not_hidden():
+    # A flip sends 0, then the new position, with the same ts_event as the fill.
+    legs = {"leg_details": [{"leg_id": "A", "net_qty": -100.0}]}
+    result = _build(
+        _new("A"), _fill("A", 10), _position(100.0, 10),
+        _new("B", qty=200.0, side=2.0), _fill("B", 20, qty=200.0, side=2.0), _position(0.0, 20), _stop(40, **legs))
+    assert {"position_mismatch", "position_vs_fills"} <= set(_codes(result))
+
+
+def test_unusable_fill_newer_than_the_update_makes_the_position_unknown():
+    result = _build(_new("A"), _fill("A", 10), _position(100.0, 10), _fill("X", 20, side=0.0), _stop(40, **FLAT_LEGS))
+    assert "position_unknown" in _codes(result)
+    assert not _fact(result, "At end of run")["available"]
+
+
+def test_position_that_started_before_the_run_is_kept_and_flagged():
+    result = _build(_new("A"), _fill("A", 10), _position(0.0, 10), _stop(40, **FLAT_LEGS))
+    assert "0 (flat)" in _fact(result, "At end of run")["value"]
+    assert "position_vs_fills" in _codes(result)
+
+
+def test_saved_order_is_used_when_timestamps_are_missing():
+    events = [(t, {k: v for k, v in raw.items() if k != "ts_event"}) for t, raw in SPY]
+    m = _metrics(*events, _stop(40, **FLAT_LEGS))["position"]
+    assert m["latest_net_qty"]["value"] == {"AAPL": 0.0}
+    assert m["time_in_position_s"]["value"] is None
+
+
+def test_time_in_position_ends_at_the_newer_fill():
+    m = _metrics(*SPY, _stop(5_000, **FLAT_LEGS))["position"]
+    assert m["time_in_position_s"]["value"] == {"AAPL": 0.02}
+
+
+def test_running_strategy_shows_latest_position_without_position_warnings():
+    result = _build(*SPY, termination="UNKNOWN")
+    assert "0 (flat)" in _fact(result, "Latest")["value"]
+    assert not POSITION_CODES & set(_codes(result))

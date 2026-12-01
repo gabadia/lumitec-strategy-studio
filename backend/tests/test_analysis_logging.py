@@ -214,3 +214,61 @@ def test_model_gets_metrics_and_is_told_to_use_them(run_db, monkeypatch, capsys)
     assert "Never subtract one from the other" in system
     metrics = system.split("## Computed Metrics (JSON)\n")[1].split("\n\n")[0]
     assert json.loads(metrics)["fills"]["events"]["value"] == 201
+
+
+BAD = "SELECT nope FROM events"
+GOOD = "SELECT COUNT(*) FROM events"
+
+
+def test_claude_stops_after_repeated_failed_queries(run_db, monkeypatch, capsys):
+    bad = _claude(_tool(BAD), stop="tool_use")
+    calls = _use_claude(monkeypatch, [bad] * 4 + [_claude(_text("final answer"))])
+    body, log = _analyze(capsys)
+
+    assert len(calls) == log["model_calls"] == 5
+    assert log["query_errors"] == 4 and log["stopped_on_query_errors"] is True
+    assert log["hit_round_limit"] is False and log["status"] == "ok"
+    assert body.index("queries in a row failed") < body.index("final answer")
+    assert "tools" not in calls[-1]
+    assert "Don't guess" in calls[-1]["messages"][-1]["content"]
+    # every tool call must have its result before the final request
+    assert calls[-1]["messages"][-2]["content"][0]["type"] == "tool_result"
+
+
+def test_a_successful_query_resets_the_failure_count(run_db, monkeypatch, capsys):
+    bad = _claude(_tool(BAD), _tool(BAD), _tool(BAD), stop="tool_use")
+    good = _claude(_tool(GOOD), stop="tool_use")
+    _use_claude(monkeypatch, [bad, good, bad, _claude(_text("answer"))])
+    _, log = _analyze(capsys)
+    assert log["query_errors"] == 6 and log["stopped_on_query_errors"] is False
+
+
+def test_a_round_that_ends_with_a_successful_query_continues(run_db, monkeypatch, capsys):
+    mixed = _claude(*[_tool(BAD)] * 5, _tool(GOOD), stop="tool_use")
+    _use_claude(monkeypatch, [mixed, _claude(_text("answer"))])
+    _, log = _analyze(capsys)
+    assert log["query_errors"] == 5 and log["stopped_on_query_errors"] is False
+
+
+def test_openai_stops_after_repeated_failed_queries(run_db, monkeypatch, capsys):
+    create, calls = _fake_create([_gpt(sql=BAD)] * 4 + [_gpt(content="final answer")])
+    monkeypatch.setattr(main, "_provider", lambda m: "openai")
+    monkeypatch.setattr(main, "_openai", NS(chat=NS(completions=NS(create=create))))
+    body, log = _analyze(capsys)
+
+    assert len(calls) == log["model_calls"] == 5
+    assert log["stopped_on_query_errors"] is True and "final answer" in body
+    assert "tools" not in calls[-1]
+
+
+def test_cut_off_answer_after_failed_queries_is_still_flagged(run_db, monkeypatch, capsys):
+    bad = _claude(_tool(BAD), stop="tool_use")
+    _use_claude(monkeypatch, [bad] * 4 + [_claude(_text("partial"), stop="max_tokens")])
+    body, log = _analyze(capsys)
+    assert log["status"] == "incomplete" and "cut off" in body
+
+
+def test_model_is_told_which_position_to_use(run_db, monkeypatch, capsys):
+    calls = _use_claude(monkeypatch, [_claude(_text("answer"))])
+    _analyze(capsys)
+    assert "use position.latest_net_qty" in calls[0]["system"]

@@ -470,10 +470,88 @@ def _ending(rows: list[dict], terminal_types: set[str]) -> tuple[dict, dict | No
     }, "first recorded terminal event; Studio does not save later events", 1), terminal
 
 
+def _position_fills(rows: list[dict]) -> list[dict]:
+    """Fills as signed quantities. qty is None if a fill can't be used."""
+    result = []
+    for row in rows:
+        if row["event_type"].lower() not in FILL_EVENT_TYPES:
+            continue
+        payload = event_payload(row["raw"])
+        order = _order(payload)
+        symbol = payload.get("symbol") or order.get("symbol") or order.get("instrument_id")
+        side, qty = _SIDES.get(str(order.get("order_side")).upper()), to_float(order.get("last_qty"))
+        usable = bool(symbol) and side is not None and qty is not None
+        result.append({
+            "symbol": str(symbol) if symbol else None,
+            "position_id": str(order["position_id"]) if order.get("position_id") else None,
+            "qty": (qty if side == "buy" else -qty) if usable else None,
+            "ns": _event_ns(row["raw"]), "id": row["id"],
+        })
+    return result
+
+
+def _is_newer(fill: dict, update: dict) -> bool:
+    """A position update carries the ts_event of the fill that caused it, so
+    equal means it includes that fill. Without timestamps, use saved order."""
+    if fill["ns"] is not None and update["ns"] is not None:
+        return fill["ns"] > update["ns"]
+    return fill["id"] > update["id"]
+
+
+def _latest_position(rows: list[dict], updates: list[dict]) -> tuple[dict, list[dict]]:
+    """Last update per position plus any newer fills, and the positions after
+    those fills. An update can be out of date: the run can end (and saving
+    stop) between a fill and its update."""
+    fills = _position_fills(rows)
+    if not updates and not fills:
+        return _missing("no position updates or fills recorded"), []
+
+    last = {(u["symbol"], u["position_id"]): u for u in updates}
+    position_ids: dict[str, set] = defaultdict(set)
+    for symbol, pid in last:
+        position_ids[symbol].add(pid)
+    current = {key: u["qty"] for key, u in last.items()}
+    newer: Counter[str] = Counter()
+    points: list[dict] = []
+
+    for fill in fills:
+        if fill["qty"] is None:
+            if not last or any(_is_newer(fill, u) for u in last.values()):
+                return _missing("a fill that affects the latest position has no usable symbol, side or quantity"), []
+            continue
+        symbol, pid = fill["symbol"], fill["position_id"]
+        if pid is None and position_ids[symbol]:
+            if len(position_ids[symbol]) > 1:
+                return _missing("a fill has no position ID, and its symbol has several positions"), []
+            pid = next(iter(position_ids[symbol]))
+        key = (symbol, pid or "")
+        update = last.get(key)
+        if update is not None and not _is_newer(fill, update):
+            continue  # the update already includes this fill
+        current[key] = current.get(key, 0.0) + fill["qty"]
+        newer[symbol] += 1
+        points.append({"symbol": symbol, "position_id": key[1], "qty": current[key],
+                       "ns": fill["ns"], "id": fill["id"]})
+
+    totals: dict[str, float] = defaultdict(float)
+    for (symbol, _), qty in current.items():
+        totals[symbol] += qty
+    if not updates:
+        source = "recorded fills only; no usable position updates"
+    elif newer:
+        source = "last position update plus newer recorded fills"
+    else:
+        source = "position updates; no newer fills recorded"
+    metric = _metric({s: _num(q) for s, q in sorted(totals.items())}, source, len(updates) + len(points))
+    # Fills newer than (or with no) position update, by symbol
+    metric["fills_without_newer_update"] = dict(sorted(newer.items()))
+    return metric, points
+
+
 def _position_metrics(rows: list[dict], terminal: dict | None) -> dict:
     result: dict = {}
     updates = [r for r in rows if r["event_type"] == "position.update"]
-    parsed = []
+    parsed: list[dict] | None = []
     for row in updates:
         data = event_payload(row["raw"])
         pos = data.get("position")
@@ -482,21 +560,24 @@ def _position_metrics(rows: list[dict], terminal: dict | None) -> dict:
         if not symbol or not pos.get("position_id") or qty is None:
             parsed = None
             break
-        parsed.append((str(symbol), str(pos["position_id"]), qty, _event_ns(row["raw"])))
+        parsed.append({"symbol": str(symbol), "position_id": str(pos["position_id"]), "qty": qty,
+                       "ns": _event_ns(row["raw"]), "id": row["id"]})
 
-    if not updates:
-        result["last_recorded_net_qty"] = result["time_in_position_s"] = _missing("no position updates recorded")
-    elif parsed is None:
-        result["last_recorded_net_qty"] = result["time_in_position_s"] = _missing(
-            "a position update has no symbol, position ID or quantity")
+    result["latest_net_qty"], points = _latest_position(rows, parsed or [])
+    if not parsed:
+        reason = ("no position updates recorded" if not updates
+                  else "a position update has no symbol, position ID or quantity")
+        result["last_position_update_net_qty"] = result["time_in_position_s"] = _missing(reason)
     else:
         last: dict[str, dict[str, float]] = defaultdict(dict)
-        for symbol, pid, qty, _ in parsed:
-            last[symbol][pid] = qty
-        result["last_recorded_net_qty"] = _metric(
+        for u in parsed:
+            last[u["symbol"]][u["position_id"]] = u["qty"]
+        result["last_position_update_net_qty"] = _metric(
             {s: _num(sum(q.values())) for s, q in sorted(last.items())},
-            "last position.update; may not be the final position", len(parsed))
-        result["time_in_position_s"] = _time_in_position(rows, parsed, terminal)
+            "last position.update only; can be out of date, so use latest_net_qty", len(parsed))
+        result["time_in_position_s"] = (
+            _time_in_position(rows, parsed, points, terminal) if result["latest_net_qty"]["value"] is not None
+            else _missing(result["latest_net_qty"]["not_available"]))
 
     legs = event_payload(terminal["raw"]).get("leg_details") if terminal else None
     if (isinstance(legs, list) and legs
@@ -510,21 +591,21 @@ def _position_metrics(rows: list[dict], terminal: dict | None) -> dict:
     return result
 
 
-def _time_in_position(rows: list[dict], parsed: list[tuple], terminal: dict | None) -> dict:
-    times = [ns for *_, ns in parsed]
-    if any(ns is None for ns in times):
-        return _missing("a position update has no usable ts_event")
-    if any(b < a for a, b in zip(times, times[1:])):
+def _time_in_position(rows: list[dict], updates: list[dict], newer: list[dict], terminal: dict | None) -> dict:
+    if any(p["ns"] is None for p in [*updates, *newer]):
+        return _missing("a position update or newer fill has no usable ts_event")
+    if any(b["ns"] < a["ns"] for a, b in zip(updates, updates[1:])):
         return _missing("position updates are out of ts_event order")
+    changes = sorted([*updates, *newer], key=lambda p: p["ns"])  # stable: keeps saved order for ties
     end = _event_ns(terminal["raw"]) if terminal else next(
         (ns for ns in (_event_ns(r["raw"]) for r in reversed(rows)) if ns is not None), None)
-    if end is None or end < times[-1]:
-        return _missing("no usable end time after the last position update")
+    if end is None or end < changes[-1]["ns"]:
+        return _missing("no usable end time after the last position change")
 
     held: dict[str, float] = defaultdict(float)
     open_qty: dict[str, dict[str, float]] = defaultdict(dict)
     since: dict[str, float] = {}
-    for symbol, pid, qty, ns in parsed:
+    for symbol, pid, qty, ns in ((p["symbol"], p["position_id"], p["qty"], p["ns"]) for p in changes):
         if any(open_qty[symbol].values()):
             held[symbol] += ns - since[symbol]
         open_qty[symbol][pid] = qty
@@ -535,8 +616,8 @@ def _time_in_position(rows: list[dict], parsed: list[tuple], terminal: dict | No
             held[symbol] += end - since[symbol]
     return _metric(
         {s: _num(ns / 1e9, 3) for s, ns in sorted(held.items())},
-        "ts_event of position updates, up to the " + ("terminal event" if terminal else "last recorded event"),
-        len(parsed))
+        "ts_event of position updates and newer fills, up to the "
+        + ("terminal event" if terminal else "last recorded event"), len(changes))
 
 
 def _stream_metrics(rows: list[dict]) -> dict:
