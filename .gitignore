@@ -21,3 +21,6 @@ frontend/dist/
 # Editor
 .vscode/
 *.code-workspace
+
+# Saved run databases (strategy code, trading activity, account IDs)
+/data/runs/
