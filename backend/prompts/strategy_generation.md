@@ -314,6 +314,7 @@ The implementation must:
 
 - Follow Lumitec strategy structure
 - Use Config + ConfigParams pattern (in the correct order above)
+- Get every traded symbol from `self.legs`; never add a symbol field to Config or ConfigParams
 - Enforce risk limits before submitting orders
 - Use correct order submission APIs
 - Track position and orders explicitly

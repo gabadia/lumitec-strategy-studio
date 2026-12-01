@@ -511,7 +511,28 @@ async def _preview_objective(code: str, auth_header: str = "") -> str | None:
         return None
 
 
-async def _extract_metadata(code: str, intent: str = "", auth_header: str = "") -> dict:
+def _declared_symbol(code: str) -> str | None:
+    """The default a strategy explicitly declares as `symbol: str = "..."` in
+    Config/ConfigParams. None if there isn't one or the classes disagree.
+    Never guessed from other text: "CHANGE LOG" could become ticker LOG."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    found = set()
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef) or cls.name not in ("Config", "ConfigParams"):
+            continue
+        for node in cls.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "symbol":
+                value = node.value.value if isinstance(node.value, ast.Constant) else None
+                if not isinstance(value, str) or not value.strip():
+                    return None
+                found.add(value.strip().upper())
+    return found.pop() if len(found) == 1 else None
+
+
+async def _extract_metadata(code: str, auth_header: str = "") -> dict:
     """Extract class name, objective, symbol, legs, and safety constraints."""
     # Class name
     m = re.search(r'class\s+(\w+)\s*\(LumitecBaseStrategy\)', code)
@@ -525,21 +546,6 @@ async def _extract_metadata(code: str, intent: str = "", auth_header: str = "") 
         m = re.search(rf'{fname}\s*[=:]\s*([\d.]+)', code)
         if m:
             constraints[fname] = float(m.group(1))
-
-    # Symbol — code first, then intent
-    _noise = {'BUY', 'SELL', 'DAY', 'GTC', 'MID', 'BID', 'ASK', 'A', 'I'}
-    symbol = None
-    for pat in (
-        r'["\']([A-Z]{2,5})["\']',      # quoted ticker in code
-        r'\b([A-Z]{2,5})\b',             # bare uppercase word in intent
-    ):
-        src = code if symbol is None else intent
-        m = re.search(pat, src)
-        if m and m.group(1) not in _noise:
-            symbol = m.group(1)
-            break
-    if not symbol:
-        symbol = "AAPL"
 
     # Legs from leg_schema if present
     # Respect fixed_side — if fixed_side is False or side is None, leg is user-selectable (submit as "BUY" default)
@@ -558,11 +564,17 @@ async def _extract_metadata(code: str, intent: str = "", auth_header: str = "") 
                 else:
                     side = "BUY"  # user-selectable — default to BUY for submission
                 leg_id = chr(ord('A') + i)
-                legs.append({"leg_id": leg_id, "symbol": symbol, "quantity": 100, "side": side, "tif": "DAY"})
+                legs.append({"leg_id": leg_id, "symbol": "", "quantity": 100, "side": side, "tif": "DAY"})
         except Exception:
             pass
     if not legs:
-        legs = [{"leg_id": "A", "symbol": symbol, "quantity": 100, "side": "BUY", "tif": "DAY"}]
+        legs = [{"leg_id": "A", "symbol": "", "quantity": 100, "side": "BUY", "tif": "DAY"}]
+
+    # One declared symbol can't say which of several legs it belongs to.
+    # Blank means the user must enter it; _phase_submit rejects blanks.
+    symbol = _declared_symbol(code) if len(legs) == 1 else None
+    if symbol:
+        legs[0]["symbol"] = symbol
 
     return {
         "class_name": class_name,
@@ -1274,6 +1286,29 @@ async def _phase_submit(
         yield {"type": "_submit_done", "success": False, "strategy_id": None}
         return
 
+    missing = [
+        str(leg.get("leg_id") or "?") for leg in metadata["legs"]
+        if not str(leg.get("symbol") or "").strip()
+    ]
+    if missing:
+        gate_content = f"Enter a symbol in LEGS for: {', '.join(missing)}. Nothing was submitted."
+        yield {
+            "type": "tool_result",
+            "id": "submit_gate",
+            "name": "validate_strategy",
+            "content": gate_content,
+            "duration_ms": 0,
+            "turn": turn,
+            "failed": True,
+        }
+        yield {
+            "type": "text_delta",
+            "delta": f"\n**Cannot submit — {gate_content}**",
+            "turn": turn,
+        }
+        yield {"type": "_submit_done", "success": False, "strategy_id": None}
+        return
+
     class_name = metadata["class_name"]
     strategy_id = f"{class_name}-{uid8}-{account_id}"
     headers = {"Authorization": auth_header} if auth_header else {}
@@ -1312,10 +1347,7 @@ async def _phase_submit(
             "log_trades": False,
             "log_quotes": True,
             "strategy_params": strategy_params or {},
-            "legs": metadata.get("legs", [
-                {"leg_id": "A", "symbol": metadata.get("symbol", "AAPL"),
-                 "quantity": 100, "side": "BUY", "tif": "DAY"}
-            ]),
+            "legs": metadata["legs"],
             "start_time": start_iso,
             "end_time": end_iso,
             "validation_profile": _normalize_validation_profile(validation_profile),
@@ -1591,7 +1623,7 @@ async def run_strategy_workflow(
                 yield {"type": "error", "message": "Failed to repair missing strategy scaffold"}
                 return
 
-        metadata = await _extract_metadata(code, intent, auth_header=auth_header)
+        metadata = await _extract_metadata(code, auth_header=auth_header)
 
         # ── Phase 2: Validate + fix ────────────────────────────────
         validated = False

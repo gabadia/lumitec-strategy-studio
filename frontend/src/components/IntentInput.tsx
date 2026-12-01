@@ -245,14 +245,17 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
     } finally { setParseBusy(false) }
   }, [editorCode, parseBusy])
 
+  const missingSymbol = legs.some(l => !l.symbol.trim())
+
   const handleResubmit = useCallback(() => {
+    if (legs.some(l => !l.symbol.trim())) return
     const strategyParams: Record<string, unknown> = {}
     for (const p of params) strategyParams[p.name] = p.value
     // Convert datetime-local values (local browser time) to ISO 8601 UTC
     const toISO = (local: string) => local ? new Date(local).toISOString() : ''
     setShowChangeSubmission(false)
     setShowFeedback(false)
-    onResubmit(legs, strategyParams, editorCode, supervisorId, toISO(startTime), toISO(endTime))
+    onResubmit(legs.map(l => ({ ...l, symbol: l.symbol.trim() })), strategyParams, editorCode, supervisorId, toISO(startTime), toISO(endTime))
   }, [legs, params, editorCode, supervisorId, startTime, endTime, onResubmit])
 
   useEffect(() => {
@@ -816,7 +819,7 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
                   <div key={leg.leg_id} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                     <span style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', minWidth: 24 }}>{leg.leg_id}</span>
                     <input value={leg.symbol} onChange={e => setLegs(prev => prev.map((l, j) => j === i ? { ...l, symbol: e.target.value.toUpperCase() } : l))}
-                      placeholder="Symbol" style={{ width: 72, padding: '3px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)' }} />
+                      placeholder="Symbol" required aria-invalid={!leg.symbol.trim()} style={{ width: 72, padding: '3px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', border: `1px solid ${leg.symbol.trim() ? 'var(--border)' : 'var(--red)'}`, borderRadius: 4, color: 'var(--text)' }} />
                     <input type="number" value={leg.quantity} onChange={e => setLegs(prev => prev.map((l, j) => j === i ? { ...l, quantity: parseInt(e.target.value) || 0 } : l))}
                       style={{ width: 72, padding: '3px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)' }} />
                     <select value={leg.side} onChange={e => setLegs(prev => prev.map((l, j) => j === i ? { ...l, side: e.target.value } : l))}
@@ -896,9 +899,12 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
             </div>
           </div>
 
+          {missingSymbol && (
+            <div role="alert" style={{ fontSize: 11, color: 'var(--red)' }}>Enter a symbol for every leg before submitting.</div>
+          )}
           <div style={{ display: 'flex', gap: 6 }}>
-            <button onClick={handleResubmit}
-              style={{ padding: '5px 14px', borderRadius: 4, fontWeight: 600, fontSize: 12, border: 'none', background: 'var(--accent)', color: '#fff', cursor: 'pointer' }}>
+            <button onClick={handleResubmit} disabled={missingSymbol}
+              style={{ padding: '5px 14px', borderRadius: 4, fontWeight: 600, fontSize: 12, border: 'none', background: 'var(--accent)', color: '#fff', cursor: missingSymbol ? 'not-allowed' : 'pointer', opacity: missingSymbol ? 0.5 : 1 }}>
               {isFirstSubmit ? 'Submit' : 'Resubmit'}
             </button>
             <button onClick={() => { setShowChangeSubmission(false); setShowFeedback(true) }}

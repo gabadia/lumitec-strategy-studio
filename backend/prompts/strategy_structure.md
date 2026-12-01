@@ -163,6 +163,9 @@ def set_oms_type(self, oms_type) -> None:
 ```
 
 ### on_start — subscribe to market data here
+
+**Symbols come from `self.legs`, which the trader fills in under LEGS. Never add a `symbol` (or `symbol_a`, `symbol_b`, …) field to `Config` or `ConfigParams`.** It shows up as a second, confusing symbol box. When editing an existing strategy, don't remove a symbol field its code uses unless asked.
+
 ```python
 def on_start(self) -> None:
     super().on_start()              # must call super()

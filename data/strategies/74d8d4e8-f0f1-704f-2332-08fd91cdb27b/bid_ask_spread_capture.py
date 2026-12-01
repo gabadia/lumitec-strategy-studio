@@ -76,7 +76,7 @@ Logic:
   mark-to-market P&L against max_gain and max_loss limits.
 
 Key parameters:
-  - symbol              - instrument to make markets on
+  - (symbol comes from LEGS, not a parameter)
   - order_size          - shares per child order
   - min_spread          - minimum bid/ask spread required to quote
   - max_inventory       - maximum long or short inventory allowed
@@ -132,7 +132,6 @@ class Config(LumitecStrategyConfig):
     max_loss: float = 500.0
     max_active_orders_per_side: int = 1
     max_order_rate_per_second: float = 2.0
-    symbol: str = "AAPL"
     order_size: int = 100
     min_spread: float = 0.01
     max_inventory: int = 500
@@ -153,7 +152,6 @@ class ConfigParams:
     max_loss: float = 500.0                  # Stop when MTM P&L falls below –this
     max_active_orders_per_side: int = 1      # Max simultaneous orders per side
     max_order_rate_per_second: float = 2.0   # Max order submission rate
-    symbol: str = "AAPL"
     order_size: int = 100           # Shares per child order
     min_spread: float = 0.01        # Minimum bid/ask spread to quote
     max_inventory: int = 500        # Max long or short inventory
