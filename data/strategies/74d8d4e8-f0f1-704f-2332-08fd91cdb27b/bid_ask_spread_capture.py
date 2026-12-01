@@ -220,9 +220,10 @@ class ConfigParams:
 # 3. Strategy
 # ---------------------------------------------------------------------------
 class BidAskSpreadCapture(LumitecBaseStrategy):
-    mission    = StrategyMission.MARKET_MAKING
-    objective  = StrategyObjective.SIGNAL_DRIVEN
-    leg_mode   = LegMode.CONTINUOUS
+    mission: StrategyMission = StrategyMission.MARKET_MAKING
+    objective: StrategyObjective = StrategyObjective.SIGNAL_DRIVEN
+    leg_mode: LegMode = LegMode.CONTINUOUS
+
     leg_schema = [{"label": "Leg A", "side": None, "fixed_side": False}]
 
     # Ticks per price unit. 100 == penny ticks, matching the `f"{x:.2f}"`
