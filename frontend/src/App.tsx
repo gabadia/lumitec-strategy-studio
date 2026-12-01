@@ -4,7 +4,7 @@ import IntentInput from './components/IntentInput'
 import ActivityFeed from './components/ActivityFeed'
 import StrategyEventsFeed from './components/StrategyEventsFeed'
 import CodePanel from './components/CodePanel'
-import RunQA from './components/RunQA'
+import RunPanel from './components/RunPanel'
 import StrategyLogs from './components/StrategyLogs'
 import StatusStepper from './components/StatusStepper'
 import LoginGate from './components/LoginGate'
@@ -608,6 +608,8 @@ export default function App() {
   const email = useSessionStore((s) => s.email)
   const logout = useSessionStore((s) => s.logout)
   const [showClearRuns, setShowClearRuns] = useState(false)
+  // Only for viewing in Run Q&A; never used by Stop, Logs or live events
+  const [pastRunId, setPastRunId] = useState<string | null>(null)
 
   return (
     <LoginGate>
@@ -690,7 +692,12 @@ export default function App() {
             ))}
           </div>
           {rightPanel === 'code' ? <CodePanel /> : rightPanel === 'qa' ? (
-            <RunQA strategyId={activeStrategyId} modelSettings={modelSettings} />
+            <RunPanel
+              activeStrategyId={activeStrategyId}
+              pastRunId={pastRunId}
+              onPastRunChange={setPastRunId}
+              modelSettings={modelSettings}
+            />
           ) : (
             <StrategyLogs strategyId={activeStrategyId} supervisorId={activeSupervisorId} />
           )}

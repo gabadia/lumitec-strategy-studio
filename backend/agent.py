@@ -1480,7 +1480,9 @@ def _resolve_termination_type(terminal_str: str, content: str) -> str:
     """Return enriched termination_type for a detected terminal event."""
     if terminal_str == "strategy.stopped":
         stop_reason = _extract_stop_reason(content)
-        return _STOP_REASON_TO_TYPE.get(stop_reason or "", "FAILED")
+        # A missing or unrecognized reason isn't evidence of a failure, or of a
+        # user stop. Real failures arrive as strategy.failed or reason ERROR.
+        return _STOP_REASON_TO_TYPE.get(stop_reason or "", "STOPPED_UNKNOWN")
     return _TERMINAL_EVENTS[terminal_str] or "FAILED"
 
 

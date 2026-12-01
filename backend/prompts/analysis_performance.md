@@ -1,26 +1,26 @@
-Perform a comprehensive performance analysis of this strategy run. Cover the following areas — query the event log as needed to get precise numbers before writing your answer:
+Perform a comprehensive performance analysis of this strategy run. Start from the Computed Metrics and query the event log only for details they don't cover. If something can't be measured from this run's data, say so and why; don't estimate it:
 
 **Profitability & P&L**
-- Total realised P&L and any unrealised exposure at termination
-- Fill count, average fill price, and fill quality
-- Slippage per fill (expected vs actual price); flag any outliers
+- Last recorded realised P&L, and unrealised P&L if available
+- Any open position at the terminal event, and what that means for the P&L figures
+- Fill events, filled quantity, and average buy and sell prices per symbol
+- Slippage (expected vs actual price), only if it was recorded; flag any outliers
 
 **Execution Quality**
-- Fill ratio: orders submitted vs orders filled
-- Cancellation and rejection rates and reasons
-- Order churn (how many orders were cancelled and resubmitted)
-- Any signs of overtrading (excessive order submission relative to fills)
+- Orders with at least one fill, and fully filled orders, as a share of orders created (never use fill events ÷ orders: one order can have several fills)
+- Cancellations, rejections and rejected cancels, with reasons
+- Order churn and any signs of overtrading, judged against what this strategy is designed to do
 
 **Risk & Drawdown**
-- Maximum drawdown incurred
-- Whether the hard-stop risk limit was approached or triggered
-- Exposure duration (how long was the strategy holding a position)
+- Realised drawdown, and total drawdown if available; state what each one leaves out
+- Whether any risk limit in the strategy's code was approached or triggered
+- Time in position
 
 **Signal Efficiency**
-- Missed opportunities: bars where entry signal fired but no order was submitted (e.g. due to rate limits or pending orders)
-- How many signal-positive bars resulted in actual BUY submissions vs how many were skipped
+- Using this strategy's own entry and quoting rules, times it chose not to act and the recorded reasons
+- Only count missed opportunities if the events record the signals needed to identify them
 
 **Termination**
-- How and why the strategy ended; was it expected or a risk/error stop
+- How the run ended and the recorded stop reason. Don't call it a failure, a user stop or a risk stop unless the data says so
 
-Summarise with a clear verdict: was this run profitable, execution-quality acceptable, and risk behaviour appropriate?
+Summarise with a clear verdict: was this run profitable, execution-quality acceptable, and risk behaviour appropriate? Say how missing data limits the verdict.

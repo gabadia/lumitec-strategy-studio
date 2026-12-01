@@ -53,7 +53,8 @@ export interface StrategyRawEvent {
   eventType: string                   // event_type from supervisor
   strategyId?: string
   raw: Record<string, unknown>        // full raw event object from gateway
-  terminationType?: 'COMPLETED' | 'EXPIRED' | 'STOPPED' | 'FAILED'  // enriched by backend for terminal events
+  terminationType?: 'COMPLETED' | 'EXPIRED' | 'STOPPED' | 'FAILED'
+    | 'STOPPED_BY_USER' | 'STOPPED_RISK' | 'STOPPED_SYSTEM' | 'STOPPED_SESSION_END' | 'STOPPED_UNKNOWN'  // enriched by backend for terminal events
 }
 
 // Activity feed entry

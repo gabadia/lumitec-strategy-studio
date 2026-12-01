@@ -105,7 +105,10 @@ const EventRow = memo(function EventRow({ event }: { event: StrategyRawEvent }) 
             STOPPED:   { bg: '#0a1a3a', fg: '#90caf9', border: '#1a2a5a' },
             FAILED:    { bg: '#2a0a0a', fg: '#ff6b6b', border: '#5a1a1a' },
           }
-          const tc = tbg[event.terminationType!] ?? tbg.FAILED
+          // STOPPED_* types are neutral, except a risk stop, which stays red
+          const type = event.terminationType!
+          const neutralStop = type.startsWith('STOPPED_') && type !== 'STOPPED_RISK'
+          const tc = tbg[type] ?? (neutralStop ? tbg.STOPPED : tbg.FAILED)
           return (
             <span style={{
               fontSize: 10, fontFamily: 'var(--font-mono)', fontWeight: 700,

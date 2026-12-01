@@ -1,28 +1,24 @@
-Perform a latency and infrastructure timing analysis of this strategy run. Use the event log timestamps and the observe/decide/act event sequence to answer the following — query the database as needed for precise measurements:
+Perform a latency and infrastructure timing analysis of this strategy run. Start from the Computed Metrics and query the event log only for details they don't cover. Use `ts_event` for order timing and `ts` only for gaps in received events; never subtract one from the other. If something can't be measured from this run's data, say so and why; don't estimate it:
 
-**Observe → Decide Latency**
-- Time delta between strategy.reasoning.observe events and subsequent strategy.reasoning.decide events for the same signal cycle
-- Distribution: min, max, median latency across all observe→decide transitions
-
-**Decide → Act Latency**
-- Time delta between strategy.reasoning.decide events and the corresponding strategy.reasoning.act (order submission) events
-- Flag any decide→act gaps over 100ms as potential bottlenecks
+**Reasoning Latency**
+- Observe → decide → act latency, only if it's available. Don't pair reasoning events by guessing which ones belong together
 
 **Order Lifecycle Timing**
-- Time from order submission (act) to first acknowledgement or fill event
-- Time from submission to cancellation for any cancelled orders
-- Any orders that lingered without a terminal event for more than 1 bar period
+- Order creation → acceptance, creation → first fill, and acceptance → first fill: min, median, p95, max and sample size
+- Creation → cancellation for cancelled orders
+- Separate system latency (creation → acceptance) from time a resting order spent waiting for the market. A slow fill of a resting limit order isn't a latency problem by itself
+- Orders with no recorded fill, cancellation or rejection
 
-**Event Propagation & Timing Jitter**
-- Gap distribution between consecutive bar events — are bars arriving consistently at the expected sampling_period_seconds interval?
-- Any gaps or bursts that suggest dropped events, reconnection, or infrastructure hiccups
-- Timestamp monotonicity: are any events out of chronological order?
+**Event Delivery**
+- Gaps between received events: median, p95, max, and the largest gaps. A gap can mean a quiet market, so look for other evidence before calling it a delivery problem
+- Sequence order and `ts_event` order, using each metric's notes
+- Bar timing, only if bar events were recorded
 
 **Latency Spikes**
-- Identify the 3 worst latency outliers in the observe→decide→act chain with their timestamps and context
+- The 3 slowest creation → acceptance times, with order IDs and timestamps
 
 **Infrastructure Health**
-- Were there any relay_error, connection, or heartbeat gap events?
-- Did the event stream terminate cleanly or was it cut off?
+- Any recorded connection, heartbeat or error events. If none were recorded, say that this doesn't prove there were no problems
+- Whether a terminal event was recorded. Later events aren't saved
 
-Summarise: did latency or infrastructure behaviour materially affect execution quality during this run?
+Summarise: does the recorded data show that latency or infrastructure behaviour materially affected execution quality? Say how missing data limits the conclusion.

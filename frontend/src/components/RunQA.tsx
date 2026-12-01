@@ -1,5 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { authHeaders } from '../auth/cognito'
+import RunFacts from './RunFacts'
 
 interface Message {
   role: 'user' | 'assistant'
@@ -16,9 +17,10 @@ interface AnalysisPrompt {
 interface Props {
   strategyId: string | null
   modelSettings: { generateModel: string }
+  onBusyChange?: (busy: boolean) => void
 }
 
-export default function RunQA({ strategyId, modelSettings }: Props) {
+export default function RunQA({ strategyId, modelSettings, onBusyChange }: Props) {
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
@@ -32,6 +34,12 @@ export default function RunQA({ strategyId, modelSettings }: Props) {
       .then(data => { if (data?.prompts) setAnalysisPrompts(data.prompts) })
       .catch(() => {})
   }, [])
+
+  // Lets the parent block switching runs while an answer is in progress
+  useEffect(() => {
+    onBusyChange?.(busy)
+    return () => onBusyChange?.(false)
+  }, [busy, onBusyChange])
 
   // Clear conversation when the active strategy changes
   useEffect(() => {
@@ -218,6 +226,13 @@ export default function RunQA({ strategyId, modelSettings }: Props) {
         )}
       </div>
 
+      <RunFacts strategyId={strategyId} />
+      {strategyId && (
+        <div style={{ padding: '6px 12px 0', color: 'var(--text-muted)', fontSize: 10 }}>
+          AI explanations are optional and can be wrong. The facts above take priority.
+        </div>
+      )}
+
       {/* Preset analysis buttons */}
       {strategyId && analysisPrompts.length > 0 && (
         <div style={{ padding: '6px 10px', borderBottom: '1px solid var(--border)', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -244,7 +259,7 @@ export default function RunQA({ strategyId, modelSettings }: Props) {
       <div style={{ flex: 1, overflowY: 'auto', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
         {!strategyId ? (
           <div style={{ color: 'var(--text-muted)', fontSize: 11, fontStyle: 'italic' }}>
-            No active run — submit a strategy to enable run analysis.
+            No run selected — open a past run above, or submit a strategy.
           </div>
         ) : messages.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', fontSize: 11, fontStyle: 'italic' }}>
@@ -254,7 +269,7 @@ export default function RunQA({ strategyId, modelSettings }: Props) {
         {messages.map((m, i) => (
           <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', letterSpacing: '0.05em' }}>
-              {m.role === 'user' ? 'YOU' : 'ANALYST'}
+              {m.role === 'user' ? 'YOU' : 'AI EXPLANATION'}
             </div>
             <div style={{
               fontSize: 12, lineHeight: 1.6,

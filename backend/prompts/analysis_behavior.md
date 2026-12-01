@@ -1,29 +1,27 @@
-Perform a behavioural and decision-quality analysis of this strategy run. Focus on whether the strategy acted coherently, consistently, and intelligently. Query the observe/decide/act event sequence in detail before writing your answer.
+Perform a behavioural and decision-quality analysis of this strategy run. Judge whether it acted coherently and consistently with the rules in its own code; don't assume any particular signal, indicator or bar interval. Start from the Computed Metrics and query the event log only for details they don't cover. If something can't be measured from this run's data, say so and why; don't estimate it:
 
-**Signal Consistency**
-- Were entry and exit decisions consistent with the stated signal logic? (e.g. did the strategy only enter when slope > entry_slope_threshold?)
-- Were there any bars where the signal clearly fired but no decision was recorded? Explain why.
-- Were there contradictory signals — e.g. an entry decision immediately followed by an exit decision within 1–2 bars?
+**Rule Consistency**
+- Identify the strategy's main entry, exit, quoting and cancellation rules from its code
+- Did the recorded actions follow those rules? Cite specific events
+- Any contradictory actions, judged by what the strategy is designed to do
 
 **Oscillation & Thrashing**
-- Did the strategy flip between entry and exit signals repeatedly within short windows?
-- Count any buy→cancel→buy sequences within the same bar or within 2 bars
+- Repeated place → cancel → replace sequences, and whether the strategy's rules explain them
 
 **Hesitation & Passivity**
-- Were there extended periods where a clear entry signal was present but the strategy took no action?
-- Were rate limits, order count limits, or pending-order guards responsible for blocking entries?
-- How many bars elapsed in total where `position == 0` and `slope > entry_slope_threshold` but no BUY was submitted?
+- Periods without action and any recorded reasons, such as a spread filter, pending orders or a limit
+- Only call a period a missed opportunity if the events show that the strategy's conditions were met
 
 **Overreaction**
-- Any evidence of panic exits (emergency close, forced stop) in response to normal volatility?
-- Did the stop-loss logic trigger prematurely or at an appropriate loss level?
+- Any recorded emergency closes, forced stops or risk exits, and whether the recorded conditions justified them
+- Don't treat a stop with an unrecognised reason as an overreaction
 
 **Discipline**
-- Did the strategy respect its own parameter limits throughout (max_position, max_active_orders_per_side, max_order_rate_per_second)?
-- Were there any violations or near-violations of internal constraints?
+- Compare recorded behaviour with the limits in the strategy's code. The computed peak order rate uses a rolling 1-second window; explain any difference in how the strategy defines its own rate limit
+- Violations or near-violations, and limits that can't be checked from the recorded data
 
 **Overall Decision Quality**
-- Rate the strategy's behavioural consistency on a scale from 1–5 with justification
-- Identify the single most important behavioural improvement that would have the biggest impact on this run
+- Rate behavioural consistency from 1–5 with justification, taking into account how much could be checked
+- The single most important improvement supported by the evidence
 
-Summarise: did the strategy behave coherently, or were there patterns of confusion, hesitation, or overreaction that need addressing?
+Summarise: did the strategy behave coherently, or were there patterns of confusion, hesitation, or overreaction that need addressing? Say how missing data limits the conclusion.
