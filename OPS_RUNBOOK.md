@@ -184,6 +184,10 @@ cd frontend
 npm run dev
 ```
 
+After editing `backend/.env`, run `touch backend/main.py` to reload the backend;
+the reloader only watches `.py` files, and refreshing the page doesn't reload
+settings.
+
 Tests (mocked; nothing reaches a live service), from the repo root:
 
 ```bash
@@ -265,6 +269,21 @@ All routes are registered **without** an `/api` prefix — the Vite dev proxy st
   this (handoff written, not applied — see Known Open Issues).
 
 ## Known Open Issues
+
+- **Studio doesn't check NUAM's same-UTC-day window before submitting.**
+  NUAM-TEST-1 rejects a session window that isn't entirely on today's UTC date
+  with a 422 ("start_time and end_time must be today (…) in UTC"). Studio shows
+  the error and doesn't retry or rewrite code, but each rejected submit leaves an
+  empty run database in the past-run list (three from 2026-12-01: `4012852c`,
+  `72b1f719`, `637dce14`, kept). In EST, choose both times on the same day before
+  7:00 PM. A form and backend check was offered on 2026-12-01 and not yet agreed.
+- **NUAM runs show `order.cancel_rejected` with "Unknown OrigClOrdID".** Seen in
+  NUAM run `36a11365` (2026-12-01), which still ended flat with matching totals.
+  Not investigated; possibly related to the USA stuck-cancel issue below.
+- **`position.update` P&L on NUAM may be whole CLP.** In run `36a11365`, one
+  position closed 0.003 CLP higher on 100 shares (about 0.30 CLP) but reported
+  `realized_pnl` 0. Use the strategy P&L for run totals, not a sum of position P&L.
+  Not confirmed.
 
 - **`duration_minutes: 10` isn't a reliable time limit.** Studio sends it with every
   submit, but a run on 2026-12-01 lasted 1,153 s. Don't rely on it to stop a run.
