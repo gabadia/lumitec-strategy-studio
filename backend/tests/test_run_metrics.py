@@ -169,7 +169,7 @@ def test_unfinished_run_has_no_ending_or_final_quantity():
 
 def test_negative_pnl_and_missing_unrealized():
     m = _metrics(*[_ev("strategy.update", i, realized_pnl=p, total_pnl=p, unrealized_pnl=0.0)
-                   for i, p in enumerate([0.0, -10.0, -5.0])])["pnl"]
+                   for i, p in enumerate([0.0, -10.0, -5.0])])["pnl"]["by_currency"]["value"]["unlabelled"]
     assert (m["last_realized"]["value"], m["realized_drawdown"]["value"]) == (-5.0, 10.0)
     for key in ("last_unrealized", "last_total", "total_drawdown"):
         assert _unavailable(m[key])
@@ -178,7 +178,7 @@ def test_negative_pnl_and_missing_unrealized():
 def test_empty_run():
     m = _metrics()
     assert m["fills"]["events"]["value"] == 0 and m["events"]["last_event_id"] is None
-    for metric in (m["ending"], m["pnl"]["last_realized"], m["average_slippage"], m["bar_events"],
+    for metric in (m["ending"], m["pnl"]["by_currency"], m["average_slippage"], m["bar_events"],
                    m["position"]["latest_net_qty"], m["position"]["time_in_position_s"],
                    m["event_stream"]["receipt_gaps"], m["event_stream"]["seq_out_of_order"],
                    m["reasoning"]["decide"], m["observe_decide_act_latency"], m["fills"]["by_symbol"]):

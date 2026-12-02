@@ -1,4 +1,4 @@
-Perform a latency and infrastructure timing analysis of this strategy run. Start from the Computed Metrics and query the event log only for details they don't cover. Use `ts_event` for order timing and `ts` only for gaps in received events; never subtract one from the other. If something can't be measured from this run's data, say so and why; don't estimate it:
+Perform a latency and infrastructure timing analysis of this strategy run. Start from the Computed Metrics and query the event log only for details they don't cover. Use `ts_event` for order timing and `ts` only for gaps in received events; never subtract one from the other. If something can't be measured from this run's data, say so and why; don't estimate it. If you mention a price or amount, include its recorded currency. Never convert or combine currencies, or assume dollars:
 
 **Reasoning Latency**
 - Observe → decide → act latency, only if it's available. Don't pair reasoning events by guessing which ones belong together

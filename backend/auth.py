@@ -27,9 +27,17 @@ import jwt
 from jwt.algorithms import RSAAlgorithm
 from fastapi import HTTPException, Request
 
+from environments import ENVIRONMENT_IDS
+
 COGNITO_USER_POOL_ID = os.getenv("COGNITO_USER_POOL_ID", "")
 COGNITO_REGION = os.getenv("COGNITO_REGION", "")
 COGNITO_APP_CLIENT_ID = os.getenv("COGNITO_APP_CLIENT_ID", "")
+
+# Allowed difference between this machine's clock and Cognito's. If this clock
+# is even a little behind, a brand-new token looks like it was issued in the
+# future, and the first requests after login get a 401. PyJWT also applies
+# this to expiry, so keep it small.
+CLOCK_SKEW_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -47,9 +55,28 @@ class TradingIdentity:
     supervisor_ids: list[str]
 
 
-def _load_demo_entitlements() -> dict[str, TradingIdentity]:
-    """DEMO_USER_ENTITLEMENTS is a JSON object keyed by email:
-    {"user@example.com": {"account_id": "...", "trader_id": "...", "supervisor_ids": ["USA-1", "SPAIN-1"]}}
+def _parse_identity(where: str, entry: Any) -> TradingIdentity:
+    if not isinstance(entry, dict):
+        raise RuntimeError(f"DEMO_USER_ENTITLEMENTS: {where} must be a JSON object")
+    for name in ("account_id", "trader_id"):
+        if not isinstance(entry.get(name), str) or not entry[name].strip():
+            raise RuntimeError(f"DEMO_USER_ENTITLEMENTS: {where} needs a non-empty {name}")
+    supervisors = entry.get("supervisor_ids")
+    if (not isinstance(supervisors, list) or not supervisors
+            or not all(isinstance(s, str) and s.strip() for s in supervisors)):
+        raise RuntimeError(f"DEMO_USER_ENTITLEMENTS: {where} needs a non-empty list of supervisor_ids")
+    return TradingIdentity(entry["account_id"], entry["trader_id"], list(supervisors))
+
+
+def _load_demo_entitlements() -> dict[str, dict[str, TradingIdentity]]:
+    """DEMO_USER_ENTITLEMENTS is a JSON object keyed by email. Each user has
+    one identity per environment:
+      {"user@example.com": {
+        "usa":  {"account_id": "...", "trader_id": "...", "supervisor_ids": ["USA-1"]},
+        "nuam": {"account_id": "...", "trader_id": "...", "supervisor_ids": ["NUAM-TEST-1"]}}}
+    The older flat format still works and means USA only:
+      {"user@example.com": {"account_id": "...", "trader_id": "...", "supervisor_ids": [...]}}
+    Anything else stops startup, so a typo can't change where orders go.
     """
     raw = os.getenv("DEMO_USER_ENTITLEMENTS", "").strip()
     if not raw:
@@ -58,27 +85,44 @@ def _load_demo_entitlements() -> dict[str, TradingIdentity]:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"DEMO_USER_ENTITLEMENTS is not valid JSON: {exc}")
-    result: dict[str, TradingIdentity] = {}
+    if not isinstance(parsed, dict):
+        raise RuntimeError("DEMO_USER_ENTITLEMENTS must be a JSON object keyed by email")
+
+    result: dict[str, dict[str, TradingIdentity]] = {}
     for email, entry in parsed.items():
-        result[email.lower()] = TradingIdentity(
-            account_id=entry["account_id"],
-            trader_id=entry["trader_id"],
-            supervisor_ids=list(entry["supervisor_ids"]),
-        )
+        if not isinstance(entry, dict) or not entry:
+            raise RuntimeError(f"DEMO_USER_ENTITLEMENTS: {email} must be a non-empty JSON object")
+        if {"account_id", "trader_id", "supervisor_ids"} & set(entry):
+            if set(entry) & set(ENVIRONMENT_IDS):
+                raise RuntimeError(f"DEMO_USER_ENTITLEMENTS: {email} mixes the flat and per-environment formats")
+            identities = {"usa": _parse_identity(email, entry)}
+        else:
+            unknown = sorted(set(entry) - set(ENVIRONMENT_IDS))
+            if unknown:
+                raise RuntimeError(f"DEMO_USER_ENTITLEMENTS: {email} has unknown environments: {', '.join(unknown)}")
+            identities = {env: _parse_identity(f"{email} / {env}", value) for env, value in entry.items()}
+        result[email.lower()] = identities
     return result
 
 
 _DEMO_ENTITLEMENTS = _load_demo_entitlements()
 
 
-def resolve_trading_identity(claims: Claims) -> TradingIdentity:
-    identity = _DEMO_ENTITLEMENTS.get(claims.email.lower())
+def trading_identities(claims: Claims) -> dict[str, TradingIdentity]:
+    """The user's identities by environment ID (empty if they have none)."""
+    return dict(_DEMO_ENTITLEMENTS.get(claims.email.lower(), {}))
+
+
+def resolve_trading_identity(claims: Claims, environment_id: str) -> TradingIdentity:
+    """The user's identity in this environment, or 403. Never uses another
+    environment's identity. The orchestrator still makes the final decision."""
+    identity = trading_identities(claims).get(environment_id)
     if identity is None:
         raise HTTPException(
             status_code=403,
             detail=(
-                f"'{claims.email}' is not provisioned for trading in Studio. "
-                "Ask an admin to add them to DEMO_USER_ENTITLEMENTS and grant "
+                f"'{claims.email}' is not set up for trading in environment '{environment_id}'. "
+                "Ask an admin to add it to DEMO_USER_ENTITLEMENTS and grant "
                 "entitlements via seed_entitlement.py."
             ),
         )
@@ -144,6 +188,7 @@ async def _verify_cognito_jwt(token: str) -> dict:
             key=public_key,
             algorithms=["RS256"],
             issuer=issuer,
+            leeway=CLOCK_SKEW_SECONDS,
             # Cognito ID tokens carry the client id in `aud`; access tokens
             # carry it in `client_id` instead — checked explicitly below.
             options={"verify_aud": False},

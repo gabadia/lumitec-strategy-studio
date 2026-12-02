@@ -9,7 +9,7 @@ Severities:
 """
 from __future__ import annotations
 
-from run_metrics import code_default, format_number
+from run_metrics import UNLABELLED, code_default, currency_order, format_money, format_number
 
 _CANCEL_WARNING_AFTER_S = 5.0   # while running, allow a cancel this long to be confirmed
 
@@ -22,8 +22,24 @@ def _why(metric: dict | None) -> str:
     return "Not available: " + ((metric or {}).get("not_available") or "not recorded")
 
 
-def _money(value: float) -> str:
-    return f"{'-' if value < 0 else ''}${abs(value):,.2f}"
+def _pnl_groups(metrics: dict) -> dict[str, dict]:
+    by_currency = metrics["pnl"]["by_currency"]
+    return by_currency["value"] if _ok(by_currency) else {}
+
+
+def _open_position_groups(metrics: dict, by_symbol: dict[str, float] | None) -> dict[str, dict]:
+    """P&L groups that an open position could affect. If every open symbol's
+    currency is known, only those. Otherwise, all of them, without the amounts
+    from before the first known currency."""
+    groups = _pnl_groups(metrics)
+    open_symbols = [symbol for symbol, qty in (by_symbol or {}).items() if qty]
+    fills = metrics["fills"]["by_symbol"]
+    filled = fills["value"] if _ok(fills) else {}
+    currencies = {filled.get(symbol, {}).get("currency") for symbol in open_symbols}
+    if currencies and None not in currencies and currencies <= set(groups):
+        return {c: g for c, g in groups.items() if c in currencies}
+    labelled = {c: g for c, g in groups.items() if c != UNLABELLED}
+    return labelled or groups
 
 
 def _position(qty: float) -> str:
@@ -138,11 +154,17 @@ def _position_warnings(metrics: dict, ended: bool) -> list[dict]:
                 "Some events may be missing, or the position may include earlier trades."))
 
     is_open = bool(by_symbol and any(by_symbol.values())) or (_ok(legs) and any(legs["value"].values()))
-    if is_open and _ok(metrics["pnl"]["last_realized"]) and not _ok(metrics["pnl"]["last_unrealized"]):
-        result.append(_warn(
-            "pnl_excludes_open_position", "P&L doesn't include the open position",
-            f"The last recorded realized P&L is {_money(metrics['pnl']['last_realized']['value'])}. "
-            "No usable unrealized P&L was recorded, so this isn't the full result."))
+    if is_open:
+        incomplete = {
+            c: g["last_realized"]["value"] for c, g in _open_position_groups(metrics, by_symbol).items()
+            if _ok(g["last_realized"]) and not _ok(g["last_unrealized"])
+        }
+        if incomplete:
+            amounts = "; ".join(format_money(incomplete[c], c) for c in currency_order(incomplete))
+            result.append(_warn(
+                "pnl_excludes_open_position", "P&L doesn't include the open position",
+                f"The last recorded realized P&L is {amounts}. "
+                "No usable unrealized P&L was recorded, so this isn't the full result."))
     return result
 
 
@@ -152,6 +174,14 @@ def _other_warnings(metrics: dict, termination_type: str, rate_limit: float | No
         result.append(_warn("failed", "The run failed", "A failure event or an ERROR stop reason was recorded."))
     elif termination_type == "STOPPED_RISK":
         result.append(_warn("risk_stop", "The run was stopped by a risk limit", "The recorded stop reason is RISK."))
+
+    excluded = metrics["pnl"]["excluded_mixed"]
+    if excluded["value"]:
+        result.append(_warn(
+            "mixed_currency", "Some P&L is in mixed currencies",
+            f"{excluded['value']} of {excluded['n']} strategy P&L event(s) were left out because they were marked "
+            "MIXED, or had no currency after a MIXED one. Their amounts can't be added or labelled, so the P&L and "
+            "drawdowns shown are incomplete. Check each leg's currency on the supervisor."))
 
     orders, stream = metrics["orders"], metrics["event_stream"]
     if _ok(stream["seq_out_of_order"]) and stream["seq_out_of_order"]["value"]:
@@ -237,12 +267,30 @@ def _facts(metrics: dict, termination_type: str, rate_limit: float | None) -> li
     add("Position", "Time with an open position", position["time_in_position_s"],
         lambda v: _by_key(v, lambda s: f"{s:,.1f} s"))
 
-    pnl = metrics["pnl"]
-    add("P&L", "Realized", pnl["last_realized"], _money, "Last recorded; excludes open positions")
-    add("P&L", "Unrealized", pnl["last_unrealized"], _money, "Last recorded")
-    add("P&L", "Total", pnl["last_total"], _money, "Last recorded")
-    add("P&L", "Realized drawdown", pnl["realized_drawdown"], _money, "Recorded updates only")
-    add("P&L", "Total drawdown", pnl["total_drawdown"], _money, "Recorded updates only")
+    pnl_rows = (
+        ("Realized", "last_realized", "Last recorded; excludes open positions"),
+        ("Unrealized", "last_unrealized", "Last recorded"),
+        ("Total", "last_total", "Last recorded"),
+        ("Realized drawdown", "realized_drawdown", "Recorded updates only"),
+        ("Total drawdown", "total_drawdown", "Recorded updates only"),
+    )
+    groups = _pnl_groups(metrics)
+    for currency in currency_order(groups):
+        if len(groups) == 1 and currency == UNLABELLED:
+            suffix, extra = "", "; currency not recorded"
+        elif currency == UNLABELLED:
+            suffix, extra = " (no currency)", "; before the first known currency"
+        else:
+            suffix, extra = f" ({currency})", ""
+        for label, key, note in pnl_rows:
+            add("P&L", label + suffix, groups[currency][key],
+                lambda v, c=currency: format_money(v, c), note + extra)
+    if not groups:
+        for label, _key, note in pnl_rows:
+            add("P&L", label, metrics["pnl"]["by_currency"], note=note)
+    if metrics["pnl"]["excluded_mixed"]["value"]:
+        add("P&L", "Left out (mixed currencies)", metrics["pnl"]["excluded_mixed"],
+            lambda v: f"{format_number(v)} event(s)", "Not included in any amount above")
 
     orders = metrics["orders"]
     for label, key in (("Created", "created"), ("Accepted", "accepted"),
@@ -263,11 +311,22 @@ def _facts(metrics: dict, termination_type: str, rate_limit: float | None) -> li
         for symbol, v in sorted(fills["by_symbol"]["value"].items()):
             for side, label in (("buy", "bought"), ("sell", "sold")):
                 price = v[f"{side}_avg_price"]
-                text = format_number(v[f"{side}_qty"]) + (f" at {price:,.4f} average" if price is not None else "")
+                text = format_number(v[f"{side}_qty"])
+                if price is not None:
+                    text += f" at {price:,.4f}{' ' + v['currency'] if v['currency'] else ''} average"
+                elif v[f"{side}_qty"] and v.get("avg_price_not_available"):
+                    text += f" (average price not available: {v['avg_price_not_available']})"
                 add("Fills", f"{symbol} {label}", {"value": text}, str)
     else:
         add("Fills", "Average prices", fills["by_symbol"])
-    add("Fills", "Average slippage", metrics["average_slippage"])
+    slippage = metrics["average_slippage"]
+
+    def slippage_text(groups: dict) -> str:
+        return "; ".join(
+            f"{groups[c]['average']:,.4f} {'(no currency)' if c == UNLABELLED else c}" for c in currency_order(groups))
+
+    add("Fills", "Average slippage", slippage, slippage_text,
+        f"{slippage['excluded_mixed']} mixed-currency value(s) left out" if slippage["excluded_mixed"] else "")
 
     def timing(v: dict) -> str:
         return f"median {v['median_ms']:,.1f} ms, p95 {v['p95_ms']:,.1f} ms, max {v['max_ms']:,.1f} ms"

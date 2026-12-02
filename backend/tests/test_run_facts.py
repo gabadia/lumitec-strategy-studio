@@ -109,7 +109,8 @@ def test_stuck_order_and_short_position_are_both_flagged():
     result = _build(*STUCK, _stop(104_000, leg_details=[{"leg_id": "A", "net_qty": -100.0}]))
     assert _codes(result) == ["open_position", "pnl_excludes_open_position", "unresolved_order"]
     assert "-100 (short)" in _find(result, "open_position")["title"]
-    assert "$309.37" in _find(result, "pnl_excludes_open_position")["detail"]
+    detail = _find(result, "pnl_excludes_open_position")["detail"]
+    assert "P&L is 309.37." in detail and "$" not in json.dumps(result)  # no currency recorded
     order = _find(result, "unresolved_order")
     assert order["title"].endswith("BUY-121") and "SELL-122" not in json.dumps(result["warnings"])
     for text in ("Buy 100 AAPL at 350.11", "no result was recorded", "before the order was accepted",
@@ -258,7 +259,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "RUNS_DIR", tmp_path)
 
     async def build():
-        await main._init_strategy_db(SID, "SECRET_CODE")
+        await main._init_strategy_db(SID, "SECRET_CODE", "usa", "USA-1")
         async with main.aiosqlite.connect(main._db_path(SID)) as db:
             await db.executemany(
                 "INSERT INTO events (ts, event_type, raw) VALUES (?, ?, ?)",

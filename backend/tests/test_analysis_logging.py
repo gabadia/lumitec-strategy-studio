@@ -68,7 +68,7 @@ def run_db(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "RUNS_DIR", tmp_path)
 
     async def build():
-        await main._init_strategy_db(SID, f"# {SECRET}")
+        await main._init_strategy_db(SID, f"# {SECRET}", "usa", "USA-1")
         async with main.aiosqlite.connect(main._db_path(SID)) as db:
             await db.executemany(
                 "INSERT INTO events (ts, event_type, raw) VALUES (?, ?, ?)",

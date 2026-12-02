@@ -93,6 +93,8 @@ Maintain and return this state object on every call:
 
 ## P&L Tracking Rules
 
+- Every amount is in its instrument's currency. Add the currency code only if the events include it. Never assume dollars, and never convert or add amounts in different currencies
+
 - Realized P&L: closed round-trips (BUY then SELL or SELL then BUY at different prices)
 - Unrealized P&L: open position valued at last fill price
 - Use FIFO matching for realized P&L
@@ -139,7 +141,7 @@ The `termination_type` value is pre-enriched by the backend before you receive i
 
 When a strategy stops, the supervisor emits a `FORCED_STOP` lifecycle event followed by `strategy.stopped`. The event carries:
 
-- `reason` — human-readable narrative (e.g. `"TWAP execution completed"`, `"Max loss reached: $-500.00"`)
+- `reason` — human-readable narrative (e.g. `"TWAP execution completed"`, `"Max loss reached: -500.00"`)
 - `stop_reason` — machine-readable semantic category
 
 | stop_reason | Meaning | Is it an error? |
@@ -169,7 +171,7 @@ Write one sentence per call describing what just happened.
 
 Good examples:
 - "Strategy submitted BUY 100 AAPL at 182.50, position now 100."
-- "BUY order filled at 183.10, realized P&L +$60.00."
+- "BUY order filled at 183.10, realized P&L +60.00."
 - "Strategy completed target quantity, calling forced stop."
 - "WARNING: position reached 950, approaching max_position limit of 1000."
 - "No fills this period, strategy waiting for entry conditions."

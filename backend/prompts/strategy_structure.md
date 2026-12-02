@@ -264,7 +264,9 @@ self.unsubscribe_market_data(symbol, unsubscribe_quotes=True, unsubscribe_trades
 
 # Last quote
 quote = self.last_quote(symbol)   # None if no data yet
-mid = (quote.ask_price + quote.bid_price) / 2
+if quote is not None:
+    mid = (float(quote.ask_price) + float(quote.bid_price)) / 2
+    precision = quote.bid_price.precision   # price decimals for THIS symbol
 ```
 
 Override the handler that matches your subscription:
@@ -289,12 +291,18 @@ def on_symbol_bar(self, symbol: str, bar) -> None:
 from nautilus_trader.model.enums import OrderSide, TimeInForce, BarAggregation, PriceType
 from nautilus_trader.model.objects import Price
 
+# Price decimals come from a live quote for the SAME symbol. No quote, no order.
+quote = self.last_quote(symbol)
+if quote is None:
+    return
+precision = quote.bid_price.precision
+
 # Limit order — returns order object (.client_order_id.value is the ID string)
 order = self.submit_limit_order(
     symbol=symbol,
     side=OrderSide.BUY,
     qty=100,
-    price=Price.from_str("150.25"),
+    price=Price.from_str(f"{buy_price:.{precision}f}"),
     tif=TimeInForce.DAY,
     leg_id="A",     # single-leg: always "A"; multi-leg: "A", "B", "C", …
     role="OPEN",    # OPEN / CLOSE / NEUTRALIZE
@@ -359,7 +367,8 @@ Time-only strings (`"09:30:00"`) are not accepted.
 - Both must be today's date (extraday not yet supported)
 - `end_time` must be after `start_time` and in the future
 
-### Defaults (NYSE hours)
+### Defaults (USA only — NYSE hours)
+Other environments have no default hours. Never assume these hours in strategy code.
 ```python
 start_time = "TODAY T09:30:00-04:00"   # NYSE open (EDT) — adjust offset for EST
 end_time   = "TODAY T16:00:00-04:00"   # NYSE close (EDT)
@@ -565,7 +574,7 @@ Market data:
 
 Risk controls:
 - max_position: <value>
-- max_loss: <value>
+- max_loss: <value> (in the instrument's currency)
 - max_active_orders_per_side: <value>
 - max_order_rate_per_second: <value>
 

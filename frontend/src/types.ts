@@ -31,6 +31,7 @@ export interface StrategySubmittedEvent { type: 'strategy_submitted'; strategy_i
 export interface ParamsReadyEvent {
   type: 'params_ready'
   code: string
+  class_name: string
   legs: Array<{ leg_id: string; symbol: string; quantity: number; side: string; tif: string }>
   params: Array<{ name: string; type: 'int' | 'float' | 'bool' | 'str'; value: string | number | boolean }>
   turn: number

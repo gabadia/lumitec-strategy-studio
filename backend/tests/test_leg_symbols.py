@@ -21,6 +21,7 @@ if "anthropic" not in sys.modules:
     sys.modules["anthropic"] = anthropic_stub
 
 import agent  # noqa: E402
+from environments import Environment  # noqa: E402
 
 ONE = 'leg_schema = [{"label": "Leg A", "side": None, "fixed_side": False}]'
 TWO = 'leg_schema = [{"label": "A", "side": None}, {"label": "B", "side": None}]'
@@ -54,7 +55,7 @@ def no_network(monkeypatch):
 
 
 def _symbols(code):
-    return [leg["symbol"] for leg in asyncio.run(agent._parse_submission(code))["legs"]]
+    return [leg["symbol"] for leg in asyncio.run(agent._parse_submission(code, "usa"))["legs"]]
 
 
 def test_symbol_is_blank_not_guessed_from_other_text():
@@ -81,6 +82,7 @@ def test_blank_symbol_is_never_submitted(symbol):
     async def go():
         return [e async for e in agent.run_resubmit_workflow(
             code=_code(), strategy_params={}, account_id="A", trader_id="T", supervisor_id="S", auth_header="",
+            environment=Environment("usa", "USA", "http://unused.invalid", "ws://unused.invalid"),
             legs=[{"leg_id": "A", "symbol": "AAPL"}, {"leg_id": "B", "symbol": symbol}])]
 
     events = asyncio.run(go())

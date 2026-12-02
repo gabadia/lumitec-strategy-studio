@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { authHeaders } from '../auth/cognito'
+import { environmentColor, runSourceLabel } from '../config/environments'
 
 export interface RunWarning {
   severity: 'warning' | 'notice'
@@ -19,6 +20,8 @@ export interface RunFact {
 
 export interface RunFactsData {
   strategy_id: string
+  environment: string | null    // saved with the run; null = not recorded
+  supervisor_id: string | null
   ended: boolean
   last_event_id: number | null
   warnings: RunWarning[]
@@ -43,6 +46,12 @@ export function RunFactsView({ data, error }: { data: RunFactsData | null; error
           {data && !data.ended && ' · no ending recorded yet'}
         </span>
       </div>
+
+      {data && (
+        <div style={{ ...mono, fontSize: 10, color: environmentColor(data.environment), marginBottom: 4 }}>
+          RUN ENVIRONMENT: {runSourceLabel(data.environment, data.supervisor_id)}
+        </div>
+      )}
 
       {error && (
         <div role="alert" style={{ color: 'var(--yellow)', marginBottom: 4 }}>
@@ -79,8 +88,8 @@ export function RunFactsView({ data, error }: { data: RunFactsData | null; error
           {sections.map(section => (
             <div key={section} style={{ marginTop: 6 }}>
               <div style={{ ...mono, fontSize: 10, color: 'var(--text-muted)' }}>{section.toUpperCase()}</div>
-              {data.facts.filter(f => f.section === section).map(f => (
-                <div key={f.label} style={{ display: 'flex', gap: 8 }}>
+              {data.facts.filter(f => f.section === section).map((f, i) => (
+                <div key={`${f.label}-${i}`} style={{ display: 'flex', gap: 8 }}>
                   <span style={{ flex: '0 0 40%', color: 'var(--text-dim)' }}>{f.label}</span>
                   <span style={{ flex: 1, color: f.available ? 'var(--text)' : 'var(--text-muted)', overflowWrap: 'anywhere' }}>
                     {f.value}

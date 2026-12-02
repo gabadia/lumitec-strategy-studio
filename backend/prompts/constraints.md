@@ -12,7 +12,7 @@ Every strategy must declare and enforce:
 | Limit | Description |
 |---|---|
 | `max_position` | Maximum allowed position (shares / contracts) at any time |
-| `max_loss` | Maximum allowed cumulative loss before forced stop |
+| `max_loss` | Maximum allowed cumulative loss before forced stop, in the instrument's currency (never assume dollars) |
 | `max_active_orders_per_side` | Maximum open orders on BUY side or SELL side simultaneously |
 | `max_order_rate_per_second` | Maximum order submissions per second |
 
@@ -85,9 +85,9 @@ Do not import or instantiate `RLock` in generated strategies. The base strategy 
 | 19 | `self.observe()` calls in every market data handler logging signal values |
 | 20 | `self.decide()` calls before every entry and exit decision |
 | 21 | `self.act()` calls after every order submission, cancellation, and forced_stop |
-| 23 | All arithmetic using `tick.ask_price`, `tick.bid_price`, `tick.price`, `bar.close`, `bar.open`, `bar.high`, `bar.low` MUST cast to `float` first — these are `decimal.Decimal` in Nautilus. Use `float(tick.ask_price)`. Never mix `Decimal` with `float` in `-`, `+`, `*`, `/` expressions. |
+| 23 | All arithmetic using `tick.ask_price`, `tick.bid_price`, `tick.price`, `bar.close`, `bar.open`, `bar.high`, `bar.low` MUST cast to `float` first. These are Nautilus `Price` objects, not `float` or `Decimal`. `Price - float` gives a `float`, but `Price / int` gives a `Decimal`, and `Decimal - float` raises `TypeError`. Use `float(tick.ask_price)`. |
 | 22 | Tick throttle guard in `on_quote_tick`/`on_trade_tick`/`on_symbol_quote_tick`/`on_symbol_trade_tick` — `if time.monotonic() - self._last_tick_ts < self.params.tick_throttle_interval: return`; add `self._last_tick_ts: float = 0.0` in `__init__`; add `tick_throttle_interval: float = 1.0` to `ConfigParams` |
-| 24 | Every `Price(...)` construction MUST use `Price.from_str(f"{price_float:.2f}")` — NEVER `Price(float_value)`. Passing a raw `float` to `Price()` can produce incorrect precision or a runtime error. Always format the float to the required decimal places first: `Price.from_str(f"{buy_price:.2f}")`. |
+| 24 | NEVER use a fixed number of price decimals (such as `:.2f`). Take them from a live quote for the SAME symbol: `quote = self.last_quote(symbol)`; if it's `None`, do not order; otherwise `p = quote.bid_price.precision` and `Price.from_str(f"{value:.{p}f}")`. Subscribe to quotes for every symbol you send limit orders for. Never use the currency's decimals, a MID bar or a midpoint (it can have an extra decimal). Never use `Price(value)`: it also needs a precision. Precision isn't always the minimum price step, and having a quote doesn't prove it's recent. |
 
 > **Authoritative fix guide with minimal-fix examples**: see [`validation_loop.md`](validation_loop.md).
 

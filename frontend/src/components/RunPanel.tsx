@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
 import { authHeaders } from '../auth/cognito'
+import { runSourceLabel } from '../config/environments'
 import RunQA from './RunQA'
 
-interface SavedRun {
+export interface SavedRun {
   strategy_id: string
   stored_at: string | null
+  environment: string | null    // saved with the run; null = not recorded
+  supervisor_id: string | null
   event_count: number
 }
 
@@ -14,18 +17,21 @@ interface Props {
   pastRunId: string | null
   onPastRunChange: (id: string | null) => void
   modelSettings: { generateModel: string }
+  /** An AI answer is in progress, so the page mustn't reload. */
+  onBusyChange: (busy: boolean) => void
 }
 
-function runLabel(run: SavedRun): string {
+export function runLabel(run: SavedRun): string {
   const date = run.stored_at ? new Date(run.stored_at).toLocaleString() : 'date not recorded'
-  return `${run.strategy_id} — ${date}, ${run.event_count.toLocaleString()} events`
+  const source = runSourceLabel(run.environment, run.supervisor_id)
+  return `${run.strategy_id} — ${source} — ${date}, ${run.event_count.toLocaleString()} events`
 }
 
 /**
  * Run Q&A for the current run or a saved one. Viewing a past run only changes
  * this panel: Stop, Logs and the live event feed always use the current run.
  */
-export default function RunPanel({ activeStrategyId, pastRunId, onPastRunChange, modelSettings }: Props) {
+export default function RunPanel({ activeStrategyId, pastRunId, onPastRunChange, modelSettings, onBusyChange: notifyBusy }: Props) {
   const [runs, setRuns] = useState<SavedRun[]>([])
   const [error, setError] = useState<string | null>(null)
   const [reload, setReload] = useState(0)
@@ -51,7 +57,11 @@ export default function RunPanel({ activeStrategyId, pastRunId, onPastRunChange,
     return () => abort.abort()
   }, [activeStrategyId, reload])
 
-  const onBusyChange = useCallback((value: boolean) => setBusy(value), [])
+  // RunQA also reports false when it closes, so this can't get stuck
+  const onBusyChange = useCallback((value: boolean) => {
+    setBusy(value)
+    notifyBusy(value)
+  }, [notifyBusy])
 
   const viewingPast = pastRunId !== null && pastRunId !== activeStrategyId
   const shownRunId = viewingPast ? pastRunId : activeStrategyId

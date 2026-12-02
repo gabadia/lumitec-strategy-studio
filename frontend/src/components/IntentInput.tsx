@@ -1,6 +1,13 @@
 import { useState, useCallback, useEffect, useRef, KeyboardEvent } from 'react'
 import type React from 'react'
 import { authHeaders } from '../auth/cognito'
+import { environmentColor, type StudioEnvironment } from '../config/environments'
+import {
+  NO_ENTERED_SYMBOLS, buildConfirmation, confirmationKey, formProblems, initialParams, initialWindow,
+  maxLossAmount, paramValues, restoreSymbols, strategyKey, timeZoneLabel,
+  type ConfigParam, type LegParam, type MaxLossConfirmation,
+} from '../lib/submission'
+import MaxLossConfirm from './MaxLossConfirm'
 import { useStore } from '../App'
 import type { ModelSettings } from '../App'
 import { ConfirmDialog, AlertDialog } from './Dialogs'
@@ -15,21 +22,14 @@ const AVAILABLE_MODELS = [
   { value: 'gpt-4o-mini',              label: 'GPT-4o-mini' },
 ]
 
-interface LegParam { leg_id: string; symbol: string; quantity: number; side: string; tif: string }
-interface ConfigParam { name: string; type: 'int' | 'float' | 'bool' | 'str'; value: string | number | boolean }
-
-// Real supervisors this deployment's orchestrator knows about. Whether the
-// logged-in user is actually entitled to submit against one is enforced
-// server-side (backend/main.py's resubmit-strategy route) — this is just
-// the picker's option list.
-const SUPERVISORS = ['USA-1', 'SPAIN-1']
-
 interface Props {
+  /** Where orders go. null until it's loaded and chosen; submitting is blocked until then. */
+  environment: StudioEnvironment | null
   onRun: (intent: string, strategyName?: string, existingCode?: string, workflowMode?: string) => void
   onLoad: (strategyName: string) => void
   onOpenPublished: (strategyId: string) => void | Promise<void>
   onStop: () => void
-  onResubmit: (legs: object[], strategyParams: Record<string, unknown>, code: string, supervisorId: string, startTime: string, endTime: string) => void
+  onResubmit: (legs: object[], strategyParams: Record<string, unknown>, code: string, supervisorId: string, startTime: string, endTime: string, maxLossConfirmation?: MaxLossConfirmation) => void
   isRunning: boolean
   editorCode: string   // current code in the editor — used by CODE mode
   modelSettings: ModelSettings
@@ -151,7 +151,7 @@ function describeRegistryError(status: number, data: any, overrides: Record<numb
   return `Request failed (HTTP ${status}).`
 }
 
-export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, onResubmit, isRunning, editorCode, modelSettings, onModelSettingsChange }: Props) {
+export default function IntentInput({ environment, onRun, onLoad, onOpenPublished, onStop, onResubmit, isRunning, editorCode, modelSettings, onModelSettingsChange }: Props) {
   const [intent, setIntent] = useState('')
   const [mode, setMode] = useState<Mode>('prompt')
   const [strategies, setStrategies] = useState<StrategyEntry[]>([])
@@ -174,8 +174,18 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
   const [parseBusy, setParseBusy] = useState(false)
   const [startTime, setStartTime] = useState('')
   const [endTime, setEndTime] = useState('')
-  const [supervisorId, setSupervisorId] = useState(SUPERVISORS[0])
+  const [chosenSupervisor, setSupervisorId] = useState('')
+  // Only ever one of this environment's supervisors; the first by default
+  const supervisors = environment?.supervisor_ids ?? []
+  const supervisorId = supervisors.includes(chosenSupervisor) ? chosenSupervisor : supervisors[0] ?? ''
   const [isFirstSubmit, setIsFirstSubmit] = useState(false)
+  const [parseError, setParseError] = useState<string | null>(null)
+  // NUAM's max_loss confirmation. It only counts while its key matches the
+  // form, and any change clears it, so changing a value back doesn't restore it.
+  const [currency, setCurrency] = useState('')
+  const [confirmedKey, setConfirmedKey] = useState<string | null>(null)
+  const enteredRef = useRef(NO_ENTERED_SYMBOLS)
+  const strategySource = useStore((s) => s.strategySource)
   const prevRunningRef = useRef(false)
 
   const setCode = useStore((s) => s.setCode)
@@ -190,73 +200,92 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
     prevRunningRef.current = isRunning
   }, [isRunning])
 
+  // The only place that fills in the submit form
+  const environmentId = environment?.id
+  const fillForm = useCallback((parsed: { class_name?: string; legs?: LegParam[]; params?: ConfigParam[] }, first: boolean) => {
+    const parsedLegs = parsed.legs ?? []
+    const key = strategyKey(environmentId ?? '', strategySource, parsed.class_name ?? '', parsedLegs)
+    const restored = restoreSymbols(enteredRef.current, key, parsedLegs)
+    enteredRef.current = restored.entered
+    const window = initialWindow(environmentId)
+    setStartTime(window.start)
+    setEndTime(window.end)
+    setLegs(restored.legs)
+    setParams(initialParams(environmentId, parsed.params ?? []))
+    setCurrency('')
+    setConfirmedKey(null)
+    setParseError(null)
+    setIsFirstSubmit(first)
+    setShowChangeSubmission(true)
+  }, [environmentId, strategySource])
+
   // When the backend emits params_ready after generation+validation,
   // auto-open the Change Submission form pre-populated — user must explicitly submit
   useEffect(() => {
     if (!pendingSubmission) return
     setShowFixCode(false)
-    // Default times: NYSE session (09:30–16:00 ET)
-    const toLocal = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
-    const etDateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' })
-    const etOffsetStr = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', timeZoneName: 'shortOffset' })
-      .formatToParts(new Date()).find(p => p.type === 'timeZoneName')?.value ?? 'GMT-4'
-    const etOffsetHours = parseInt(etOffsetStr.replace('GMT', '') || '-4')
-    const [y, mo, d] = etDateStr.split('-').map(Number)
-    const openET  = new Date(Date.UTC(y, mo - 1, d,  9 - etOffsetHours, 30))
-    const closeET = new Date(Date.UTC(y, mo - 1, d, 16 - etOffsetHours,  0))
-    setStartTime(toLocal(openET))
-    setEndTime(toLocal(closeET))
-    setLegs(pendingSubmission.legs as LegParam[])
-    setParams(pendingSubmission.params as ConfigParam[])
-    setIsFirstSubmit(pendingSubmission.isFirstSubmit)
-    setShowChangeSubmission(true)
+    fillForm(pendingSubmission, pendingSubmission.isFirstSubmit)
     setPendingSubmission(null)
-  }, [pendingSubmission, setPendingSubmission])
+  }, [pendingSubmission, setPendingSubmission, fillForm])
 
   const openChangeSubmission = useCallback(async () => {
     if (!editorCode.trim() || parseBusy) return
+    if (!environmentId) {
+      setParseError('Choose an environment at the top of the page first.')
+      return
+    }
     setParseBusy(true)
-    setIsFirstSubmit(false)
-    setShowFeedback(false)
-    setShowFixCode(false)
-    // Default times: NYSE session (09:30–16:00 ET) in local browser time
-    const toLocal = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
-    const etDateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' }) // YYYY-MM-DD
-    const etOffsetStr = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', timeZoneName: 'shortOffset' })
-      .formatToParts(new Date()).find(p => p.type === 'timeZoneName')?.value ?? 'GMT-4'
-    const etOffsetHours = parseInt(etOffsetStr.replace('GMT', '') || '-4') // e.g. -4 for EDT
-    const [y, mo, d] = etDateStr.split('-').map(Number)
-    const openET  = new Date(Date.UTC(y, mo - 1, d,  9 - etOffsetHours, 30))
-    const closeET = new Date(Date.UTC(y, mo - 1, d, 16 - etOffsetHours,  0))
-    setStartTime(toLocal(openET))
-    setEndTime(toLocal(closeET))
+    setParseError(null)
     try {
       const r = await fetch('/api/parse-strategy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ code: editorCode }),
+        body: JSON.stringify({ code: editorCode, environment: environmentId }),
       })
-      const d = await r.json()
-      setLegs(d.legs ?? [])
-      setParams(d.params ?? [])
-      setShowChangeSubmission(true)
+      // Never open the form from an error reply: it would have no legs
+      if (!r.ok) throw new Error(`HTTP ${r.status}`)
+      const parsed = await r.json()
+      setShowFeedback(false)
+      setShowFixCode(false)
+      fillForm(parsed, false)
     } catch (err) {
-      console.error('[parse-strategy] failed:', err)
+      setParseError(`Couldn't read the strategy's settings (${err instanceof Error ? err.message : String(err)}).`)
     } finally { setParseBusy(false) }
-  }, [editorCode, parseBusy])
+  }, [editorCode, parseBusy, environmentId, fillForm])
 
-  const missingSymbol = legs.some(l => !l.symbol.trim())
+  const updateSymbol = (index: number, value: string) => {
+    const symbol = value.toUpperCase()
+    const { key, symbols } = enteredRef.current
+    enteredRef.current = { key, symbols: { ...symbols, [legs[index].leg_id]: symbol.trim() } }
+    setLegs(prev => prev.map((l, j) => (j === index ? { ...l, symbol } : l)))
+  }
 
-  const handleResubmit = useCallback(() => {
-    if (legs.some(l => !l.symbol.trim())) return
-    const strategyParams: Record<string, unknown> = {}
-    for (const p of params) strategyParams[p.name] = p.value
+  const maxLoss = maxLossAmount(params)
+  const currentKey = confirmationKey(legs, maxLoss, currency)
+  const confirmed = confirmedKey === currentKey
+  useEffect(() => {
+    if (confirmedKey !== null && confirmedKey !== currentKey) setConfirmedKey(null)
+  }, [confirmedKey, currentKey])
+
+  const problems = formProblems({
+    environmentId, supervisorId, legs, params, start: startTime, end: endTime, currency, confirmed,
+  })
+  const canSubmit = problems.length === 0
+
+  const handleResubmit = () => {
+    if (!canSubmit) return
     // Convert datetime-local values (local browser time) to ISO 8601 UTC
     const toISO = (local: string) => local ? new Date(local).toISOString() : ''
+    const confirmation = environmentId === 'nuam' && maxLoss !== null
+      ? buildConfirmation(legs, maxLoss, currency) : undefined
+    setConfirmedKey(null) // each submit needs its own confirmation
     setShowChangeSubmission(false)
     setShowFeedback(false)
-    onResubmit(legs.map(l => ({ ...l, symbol: l.symbol.trim() })), strategyParams, editorCode, supervisorId, toISO(startTime), toISO(endTime))
-  }, [legs, params, editorCode, supervisorId, startTime, endTime, onResubmit])
+    onResubmit(
+      legs.map(l => ({ ...l, symbol: l.symbol.trim() })), paramValues(params), editorCode, supervisorId,
+      toISO(startTime), toISO(endTime), confirmation,
+    )
+  }
 
   useEffect(() => {
     if (mode !== 'existing' || strategies.length > 0) return
@@ -798,6 +827,10 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
         </div>
       )}
 
+      {parseError && !showChangeSubmission && (
+        <div role="alert" style={{ marginTop: 6, fontSize: 11, color: 'var(--red)' }}>{parseError}</div>
+      )}
+
       {/* Change Submission panel */}
       {showChangeSubmission && !isRunning && (
         <div style={{
@@ -818,8 +851,8 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
                 {legs.map((leg, i) => (
                   <div key={leg.leg_id} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                     <span style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', minWidth: 24 }}>{leg.leg_id}</span>
-                    <input value={leg.symbol} onChange={e => setLegs(prev => prev.map((l, j) => j === i ? { ...l, symbol: e.target.value.toUpperCase() } : l))}
-                      placeholder="Symbol" required aria-invalid={!leg.symbol.trim()} style={{ width: 72, padding: '3px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', border: `1px solid ${leg.symbol.trim() ? 'var(--border)' : 'var(--red)'}`, borderRadius: 4, color: 'var(--text)' }} />
+                    <input value={leg.symbol} onChange={e => updateSymbol(i, e.target.value)}
+                      placeholder="Symbol" required aria-invalid={!leg.symbol.trim()} aria-label={`Symbol for leg ${leg.leg_id}`} style={{ width: 130, padding: '3px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', border: `1px solid ${leg.symbol.trim() ? 'var(--border)' : 'var(--red)'}`, borderRadius: 4, color: 'var(--text)' }} />
                     <input type="number" value={leg.quantity} onChange={e => setLegs(prev => prev.map((l, j) => j === i ? { ...l, quantity: parseInt(e.target.value) || 0 } : l))}
                       style={{ width: 72, padding: '3px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)' }} />
                     <select value={leg.side} onChange={e => setLegs(prev => prev.map((l, j) => j === i ? { ...l, side: e.target.value } : l))}
@@ -853,17 +886,30 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
                         value={p.value as string | number}
                         onChange={e => {
                           const raw = e.target.value
-                          const val = p.type === 'int' ? parseInt(raw) : p.type === 'float' ? parseFloat(raw) : raw
+                          const val = raw === '' ? '' : p.type === 'int' ? parseInt(raw) : p.type === 'float' ? parseFloat(raw) : raw
                           setParams(prev => prev.map((q, j) => j === i ? { ...q, value: val } : q))
                         }}
                         style={{ width: 120, padding: '3px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)' }}
                       />
                     )}
-                    <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{p.type}</span>
+                    <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                      {p.type}{p.name === 'max_loss' ? " · in the instrument's currency" : ''}
+                    </span>
                   </div>
                 ))}
               </div>
             </div>
+          )}
+
+          {environmentId === 'nuam' && params.some(p => p.name === 'max_loss') && (
+            <MaxLossConfirm
+              amount={maxLoss}
+              currency={currency}
+              symbols={legs.map(l => l.symbol.trim())}
+              confirmed={confirmed}
+              onCurrencyChange={setCurrency}
+              onConfirmChange={on => setConfirmedKey(on ? currentKey : null)}
+            />
           )}
 
           {/* Supervisor */}
@@ -873,7 +919,7 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
             </div>
             <select value={supervisorId} onChange={e => setSupervisorId(e.target.value)}
               style={{ padding: '3px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)', cursor: 'pointer' }}>
-              {SUPERVISORS.map(s => <option key={s} value={s}>{s}</option>)}
+              {supervisors.map(s => <option key={s} value={s}>{s}</option>)}
             </select>
           </div>
 
@@ -882,7 +928,7 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
             <div style={{ fontSize: 11, color: 'var(--text-dim)', marginBottom: 4, fontFamily: 'var(--font-mono)' }}>
               SESSION WINDOW
               <span style={{ marginLeft: 6, color: 'var(--text-muted)', fontWeight: 400 }}>
-                ({new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(new Date()).find(p => p.type === 'timeZoneName')?.value ?? 'local'})
+                (your browser's time zone: {timeZoneLabel()})
               </span>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -899,24 +945,31 @@ export default function IntentInput({ onRun, onLoad, onOpenPublished, onStop, on
             </div>
           </div>
 
-          {missingSymbol && (
-            <div role="alert" style={{ fontSize: 11, color: 'var(--red)' }}>Enter a symbol for every leg before submitting.</div>
+          {problems.length > 0 && (
+            <div role="alert" style={{ fontSize: 11, color: 'var(--red)' }}>
+              {problems.map(problem => <div key={problem}>{problem}</div>)}
+            </div>
           )}
-          <div style={{ display: 'flex', gap: 6 }}>
-            <button onClick={handleResubmit} disabled={missingSymbol}
-              style={{ padding: '5px 14px', borderRadius: 4, fontWeight: 600, fontSize: 12, border: 'none', background: 'var(--accent)', color: '#fff', cursor: missingSymbol ? 'not-allowed' : 'pointer', opacity: missingSymbol ? 0.5 : 1 }}>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            <button onClick={handleResubmit} disabled={!canSubmit}
+              style={{ padding: '5px 14px', borderRadius: 4, fontWeight: 600, fontSize: 12, border: 'none', background: 'var(--accent)', color: '#fff', cursor: canSubmit ? 'pointer' : 'not-allowed', opacity: canSubmit ? 1 : 0.5 }}>
               {isFirstSubmit ? 'Submit' : 'Resubmit'}
             </button>
             <button onClick={() => { setShowChangeSubmission(false); setShowFeedback(true) }}
               style={{ padding: '5px 14px', borderRadius: 4, fontWeight: 600, fontSize: 12, border: '1px solid var(--border)', background: 'transparent', color: 'var(--text-dim)', cursor: 'pointer' }}>
               Back
             </button>
+            {environment && (
+              <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: environmentColor(environment.id) }}>
+                {environment.label} · {environment.account_id} · {supervisorId}
+              </span>
+            )}
           </div>
         </div>
       )}
 
       {/* Example prompts (prompt mode only) */}
-      {mode === 'prompt' && !isRunning && !intent && (
+      {mode === 'prompt' && !isRunning && !intent && environmentId !== 'nuam' && (
         <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           {EXAMPLES.map((ex, i) => (
             <button

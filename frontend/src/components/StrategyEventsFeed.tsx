@@ -1,6 +1,8 @@
 import { memo, useEffect, useRef } from 'react'
 import { useStore } from '../App'
 import type { StrategyRawEvent } from '../types'
+import { extractEventFields } from '../lib/eventFields'
+import EventMoney from './EventMoney'
 
 function formatTime(ts: number) {
   const d = new Date(ts)
@@ -27,46 +29,6 @@ function eventColor(eventType: string): { bg: string; text: string; border: stri
   return { bg: 'transparent', text: 'var(--text-dim)', border: 'transparent' }
 }
 
-function extractKeyFields(raw: Record<string, unknown>): string {
-  const data = (raw.data ?? raw) as Record<string, unknown>
-  const eventType = String(raw.type ?? raw.event_type ?? '')
-
-  // Reasoning events: show message + context from nested reasoning object
-  if (eventType.startsWith('strategy.reasoning.')) {
-    const reasoning = data.reasoning as Record<string, unknown> | undefined
-    if (reasoning) {
-      const msg = reasoning.message != null ? String(reasoning.message) : ''
-      const ctx = reasoning.context != null
-        ? (typeof reasoning.context === 'string' ? reasoning.context : JSON.stringify(reasoning.context))
-        : ''
-      const parts: string[] = []
-      if (msg) parts.push(msg)
-      if (ctx) {
-        const truncated = ctx.length > 120 ? ctx.slice(0, 120) + '…' : ctx
-        parts.push(truncated)
-      }
-      return parts.join('  |  ')
-    }
-  }
-
-  const skip = new Set([
-    'event_type', 'type', 'strategy_id', 'supervisor_id', 'timestamp', 'termination_type',
-    // nanosecond timestamps & sequence numbers — noise in the feed
-    'ts_event', 'ts_started', 'ts_opened', 'ts_completed', 'seq', 'event_level',
-    // stop_reason is rendered separately with its own highlight
-    'stop_reason',
-  ])
-  const entries = Object.entries(data)
-    .filter(([k]) => !skip.has(k))
-    .slice(0, 8)
-  if (!entries.length) return ''
-  return entries.map(([k, v]) => {
-    const val = typeof v === 'object' ? JSON.stringify(v) : String(v)
-    const truncated = val.length > 80 ? val.slice(0, 80) + '…' : val
-    return `${k}: ${truncated}`
-  }).join('  |  ')
-}
-
 function extractStopReason(raw: Record<string, unknown>): string | null {
   const data = (raw.data ?? raw) as Record<string, unknown>
   const reason = data.stop_reason
@@ -77,7 +39,7 @@ function extractStopReason(raw: Record<string, unknown>): string | null {
 const EventRow = memo(function EventRow({ event }: { event: StrategyRawEvent }) {
   const colors = eventColor(event.eventType)
   const isTerminal = Boolean(event.terminationType)
-  const fields = extractKeyFields(event.raw)
+  const { money, mixed, text: fields } = extractEventFields(event.raw)
   const stopReason = extractStopReason(event.raw)
 
   return (
@@ -129,6 +91,7 @@ const EventRow = memo(function EventRow({ event }: { event: StrategyRawEvent }) 
           stop_reason: {stopReason}
         </div>
       )}
+      <EventMoney fields={money} mixed={mixed} />
       {fields && (
         <div style={{
           marginTop: 2, fontSize: 10, color: 'var(--text-dim)',

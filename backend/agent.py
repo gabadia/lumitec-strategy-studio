@@ -19,6 +19,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field, asdict
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import AsyncIterator, Any
@@ -27,12 +28,15 @@ import anthropic
 import httpx
 from dotenv import load_dotenv
 
+from environments import Environment
+from order_safety import submit_problems, validator_errors, with_market_rules
+from run_metrics import format_money
+
 load_dotenv(override=True)
 
 # ─── API keys ────────────────────────────────────────────────────────────────
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 OPENAI_API_KEY    = os.getenv("OPENAI_API_KEY", "")
-ORCHESTRATOR_URL   = os.getenv("ORCHESTRATOR_URL",   "http://localhost:8000")
 # Same env var main.py uses for the real /strategies/publish call — this module
 # reuses it rather than introducing a second name for the same server.
 STRATEGY_SERVER_URL = os.getenv("STRATEGY_SERVER_URL", "http://localhost:8001")
@@ -532,7 +536,7 @@ def _declared_symbol(code: str) -> str | None:
     return found.pop() if len(found) == 1 else None
 
 
-async def _extract_metadata(code: str, auth_header: str = "") -> dict:
+async def _extract_metadata(code: str, environment_id: str, auth_header: str = "") -> dict:
     """Extract class name, objective, symbol, legs, and safety constraints."""
     # Class name
     m = re.search(r'class\s+(\w+)\s*\(LumitecBaseStrategy\)', code)
@@ -572,7 +576,9 @@ async def _extract_metadata(code: str, auth_header: str = "") -> dict:
 
     # One declared symbol can't say which of several legs it belongs to.
     # Blank means the user must enter it; _phase_submit rejects blanks.
-    symbol = _declared_symbol(code) if len(legs) == 1 else None
+    # NUAM always starts blank: a default in code (such as AAPL) is usually a
+    # US symbol, and it isn't the trader's choice.
+    symbol = _declared_symbol(code) if len(legs) == 1 and environment_id == "usa" else None
     if symbol:
         legs[0]["symbol"] = symbol
 
@@ -585,13 +591,13 @@ async def _extract_metadata(code: str, auth_header: str = "") -> dict:
     }
 
 
-async def _parse_submission(code: str, auth_header: str = "") -> dict:
+async def _parse_submission(code: str, environment_id: str, auth_header: str = "") -> dict:
     """
     Parse the submission schema from strategy code:
     - legs: from leg_schema (with symbol placeholder per leg)
     - params: ConfigParams fields with name, type, and current default value
     """
-    metadata = await _extract_metadata(code, auth_header=auth_header)
+    metadata = await _extract_metadata(code, environment_id, auth_header=auth_header)
 
     # Parse ConfigParams fields
     params: list[dict] = []
@@ -624,6 +630,10 @@ async def _parse_submission(code: str, auth_header: str = "") -> dict:
             except (ValueError, AttributeError):
                 value = default_raw.strip('"\'')
                 field_type = 'str'
+            if name == "max_loss" and environment_id != "usa":
+                # The code's default (often the generated 1000.0) has no
+                # currency. The trader must enter the limit themselves.
+                value = ""
             params.append({"name": name, "type": field_type, "value": value})
 
     return {
@@ -816,6 +826,7 @@ async def _phase_claude_generate(
     strategy_name: str | None,
     system_prompt: str,
     generate_model: str,
+    environment_id: str,
     turn: int = 1,
 ) -> AsyncIterator[dict]:
     """
@@ -848,6 +859,8 @@ async def _phase_claude_generate(
             "Follow the 5-step strategy generation process defined in your system prompt. "
             "When you have the final implementation (Step 4), output it in a ```python code block."
         )
+
+    user_content = with_market_rules(user_content, environment_id)
 
     full_text = ""
     yield {"type": "thinking", "turn": turn, "model": generate_model}
@@ -959,6 +972,7 @@ async def _phase_openai_validate(
     validation_system: str,
     turn_offset: int,
     fix_model: str,
+    environment_id: str,
     validation_profile: str = "prod",
 ) -> AsyncIterator[dict]:
     """
@@ -1018,9 +1032,12 @@ async def _phase_openai_validate(
         try:
             fixed_text = await _complete(
                 fix_model, validation_system,
-                f"CURRENT CODE:\n```python\n{code}\n```\n\n"
-                f"VALIDATION ERROR:\n{content}\n\n"
-                "Return the corrected Python code only.",
+                with_market_rules(
+                    f"CURRENT CODE:\n```python\n{code}\n```\n\n"
+                    f"VALIDATION ERROR:\n{content}\n\n"
+                    "Return the corrected Python code only.",
+                    environment_id,
+                ),
             )
             fixed = _clean_openai_code(fixed_text)
             if fixed:
@@ -1221,20 +1238,31 @@ async def _phase_submit(
     trader_id: str,
     supervisor_id: str,
     auth_header: str,
+    environment: Environment,
     strategy_params: dict | None = None,
     validation_profile: str = "prod",
+    max_loss_confirmation: dict | None = None,
 ) -> AsyncIterator[dict]:
     """
-    Constructs the submit payload and submits to the real Orchestrator.
+    Constructs the submit payload and submits to this environment's Orchestrator.
+
+    The submit_strategy tool_call is yielded BEFORE each request. The caller
+    saves the run record then, and closes this generator if it can't, so that
+    request is never sent. Don't move the request above that yield.
 
     There is no standalone HTTP validate endpoint against real infra (the
     validator Lambda is only reachable via IAM-restricted invoke, from
     inside the orchestrator/strategy_server Lambdas) — the orchestrator's
     own submit endpoint validates inline_code submissions server-side and
     returns 422 with structured errors BEFORE anything reaches the
-    supervisor, so a failed attempt has no side effects. On a 422, this
-    feeds the errors to the LLM fix prompt and resubmits, up to
-    MAX_VALIDATION_ATTEMPTS times.
+    supervisor, so a failed attempt has no side effects. If a 422 has the
+    validator's own errors, this feeds them to the LLM fix prompt and
+    resubmits, up to MAX_VALIDATION_ATTEMPTS times. Any other 422 stops here,
+    with no rewrite and no retry.
+
+    Order-safety checks (see order_safety.py) run before every attempt, so
+    AI-rewritten code is checked too. max_loss_confirmation is only for those
+    checks and is never sent to the orchestrator.
 
     Yields SSE events.
     Yields {"type": "_submit_done", "success": bool, "strategy_id": str|None} at the end.
@@ -1313,7 +1341,7 @@ async def _phase_submit(
     strategy_id = f"{class_name}-{uid8}-{account_id}"
     headers = {"Authorization": auth_header} if auth_header else {}
     fixing_system = _load_fixing_system()
-    submit_url = f"{ORCHESTRATOR_URL}/v1/supervisors/{supervisor_id}/strategies/submit"
+    submit_url = f"{environment.orchestrator_url}/v1/supervisors/{supervisor_id}/strategies/submit"
 
     for attempt in range(MAX_VALIDATION_ATTEMPTS):
         attempt_turn = turn + attempt
@@ -1330,6 +1358,36 @@ async def _phase_submit(
                 strategy_match = re.search(r'\nclass ' + re.escape(class_name), code)
                 if strategy_match:
                     code = code[:strategy_match.start()] + '\n\n' + config_block + code[strategy_match.start():]
+
+        problems = submit_problems(
+            environment.id,
+            code=code,
+            legs=metadata["legs"],
+            strategy_params=strategy_params,
+            start_time=start_iso,
+            end_time=end_iso,
+            max_loss_confirmation=max_loss_confirmation,
+        )
+        if problems:
+            when = " after the AI rewrite" if attempt else ""
+            gate_content = f"{environment.label} safety checks failed{when}. This attempt wasn't sent:\n" + "\n".join(
+                f"- {problem}" for problem in problems)
+            yield {
+                "type": "tool_result",
+                "id": "submit_gate",
+                "name": "validate_strategy",
+                "content": gate_content[:2000],
+                "duration_ms": 0,
+                "turn": attempt_turn,
+                "failed": True,
+            }
+            yield {
+                "type": "text_delta",
+                "delta": f"\n**Cannot submit:**\n```\n{gate_content[:2000]}\n```",
+                "turn": attempt_turn,
+            }
+            yield {"type": "_submit_done", "success": False, "strategy_id": None}
+            return
 
         config = {
             "strategy_name": class_name,
@@ -1365,7 +1423,7 @@ async def _phase_submit(
         yield {"type": "tool_executing", "name": "submit_strategy", "turn": attempt_turn}
         t0 = time.monotonic()
         try:
-            print(f"[submit] attempt={attempt} strategy_id={strategy_id} supervisor_id={supervisor_id} POST {submit_url}", flush=True)
+            print(f"[submit] attempt={attempt} environment={environment.id} strategy_id={strategy_id} supervisor_id={supervisor_id} POST {submit_url}", flush=True)
             async with httpx.AsyncClient() as client:
                 response = await client.post(submit_url, json=config, headers=headers, timeout=30.0)
             duration_ms = int((time.monotonic() - t0) * 1000)
@@ -1385,12 +1443,14 @@ async def _phase_submit(
                 err_body = err_body.get("detail", err_body) if isinstance(err_body, dict) else err_body
             except Exception:
                 err_body = {"message": content[:1000]}
-            errors = err_body.get("errors", []) if isinstance(err_body, dict) else []
-            error_content = (
-                "Errors:\n" + "\n".join(f"- [{e.get('phase', '?')}] {e.get('message', str(e))}" for e in errors)
-                if errors
-                else (err_body.get("message", content[:1000]) if isinstance(err_body, dict) else content[:1000])
-            )
+            errors = validator_errors(err_body)
+            if errors:
+                error_content = "Errors:\n" + "\n".join(f"- [{e['phase']}] {e['message']}" for e in errors)
+            elif isinstance(err_body, str):
+                error_content = err_body
+            else:
+                # Not a format we know, so show all of it
+                error_content = json.dumps(err_body, ensure_ascii=False, default=str)
 
             yield {
                 "type": "tool_result",
@@ -1401,6 +1461,19 @@ async def _phase_submit(
                 "turn": attempt_turn,
                 "failed": True,
             }
+
+            if not errors:
+                # Rewriting code can't fix this, and could break a valid strategy
+                yield {
+                    "type": "text_delta",
+                    "delta": (
+                        "\n**Submit rejected (HTTP 422). The code wasn't changed and this wasn't retried:**\n"
+                        f"```\n{error_content[:1500]}\n```"
+                    ),
+                    "turn": attempt_turn,
+                }
+                yield {"type": "_submit_done", "success": False, "strategy_id": None}
+                return
 
             if attempt == MAX_VALIDATION_ATTEMPTS - 1:
                 yield {
@@ -1420,9 +1493,12 @@ async def _phase_submit(
             try:
                 fixed_text = await _complete(
                     DEFAULT_VALIDATE_MODEL, fixing_system,
-                    f"CURRENT CODE:\n```python\n{code}\n```\n\n"
-                    f"VALIDATION ERROR (from submission attempt {attempt + 1}):\n{error_content}\n\n"
-                    "Return the corrected Python code only.",
+                    with_market_rules(
+                        f"CURRENT CODE:\n```python\n{code}\n```\n\n"
+                        f"VALIDATION ERROR (from submission attempt {attempt + 1}):\n{error_content}\n\n"
+                        "Return the corrected Python code only.",
+                        environment.id,
+                    ),
                 )
                 fixed = _clean_openai_code(fixed_text)
                 if fixed:
@@ -1522,6 +1598,7 @@ def _resolve_termination_type(terminal_str: str, content: str) -> str:
 
 async def run_strategy_workflow(
     intent: str,
+    environment: Environment,
     strategy_name: str | None = None,
     existing_code: str | None = None,
     workflow_mode: str = "fast",
@@ -1552,12 +1629,6 @@ async def run_strategy_workflow(
     try:
         yield {"type": "tools_ready", "tools": STUDIO_TOOLS, "count": len(STUDIO_TOOLS)}
 
-        # Time window — default to NYSE session (stored as UTC)
-        ET = ZoneInfo("America/New_York")
-        today_et = datetime.now(ET).date()
-        start_dt = datetime(today_et.year, today_et.month, today_et.day, 9, 30, 0, tzinfo=ET)
-        end_dt   = datetime(today_et.year, today_et.month, today_et.day, 16, 0, 0, tzinfo=ET)
-        start_iso, end_iso = _iso(start_dt), _iso(end_dt)
         uid8 = uuid.uuid4().hex[:8]
 
         # ── Phase 1: Generate ──────────────────────────────────────
@@ -1571,7 +1642,7 @@ async def run_strategy_workflow(
         # Skip when existing_code but no intent → pass code straight to validation as-is
         if not existing_code or intent.strip():
             async for event in _phase_claude_generate(
-                intent, existing_code, strategy_name, phase1_system, gen_model, turn=1
+                intent, existing_code, strategy_name, phase1_system, gen_model, environment.id, turn=1
             ):
                 if event["type"] == "_code_ready":
                     code        = event["code"]
@@ -1595,7 +1666,7 @@ async def run_strategy_workflow(
             )
             repaired_code = ""
             async for event in _phase_claude_generate(
-                repair_intent, code, strategy_name, claude_system, gen_model, turn=2
+                repair_intent, code, strategy_name, claude_system, gen_model, environment.id, turn=2
             ):
                 if event["type"] == "_code_ready":
                     repaired_code = event["code"]
@@ -1623,13 +1694,14 @@ async def run_strategy_workflow(
                 yield {"type": "error", "message": "Failed to repair missing strategy scaffold"}
                 return
 
-        metadata = await _extract_metadata(code, auth_header=auth_header)
+        metadata = await _extract_metadata(code, environment.id, auth_header=auth_header)
 
         # ── Phase 2: Validate + fix ────────────────────────────────
         validated = False
         last_error = ""
         async for event in _phase_openai_validate(
             code, validation_system, turn_offset=claude_turn, fix_model=val_model,
+            environment_id=environment.id,
             validation_profile=validation_profile,
         ):
             if event["type"] == "_validation_done":
@@ -1678,10 +1750,11 @@ async def run_strategy_workflow(
         # we never silently infer them. Parse the code here and hand the
         # defaults to the frontend so the user can review/edit before submit.
         params_turn = (reasoning_turn + 1) if workflow_mode == "full" else (summary_turn + 1)
-        parsed = await _parse_submission(code, auth_header=auth_header)
+        parsed = await _parse_submission(code, environment.id, auth_header=auth_header)
         yield {
             "type": "params_ready",
             "code": code,
+            "class_name": parsed["class_name"],
             "legs": parsed["legs"],
             "params": parsed["params"],
             "turn": params_turn,
@@ -1708,10 +1781,12 @@ async def run_resubmit_workflow(
     trader_id: str,
     supervisor_id: str,
     auth_header: str,
+    environment: Environment,
     monitor_model: str | None = None,
     start_time: str | None = None,
     end_time: str | None = None,
     validation_profile: str = "prod",
+    max_loss_confirmation: dict | None = None,
 ) -> AsyncIterator[dict]:
     """
     Re-submit flow: submits to the real Orchestrator, which validates
@@ -1720,20 +1795,18 @@ async def run_resubmit_workflow(
     Skips Phase 1 (generation) — uses the code already in the editor.
     """
 
-    ET = ZoneInfo("America/New_York")
-    today_et = datetime.now(ET).date()
-    if start_time:
-        start_iso = start_time
-    else:
-        start_iso = _iso(datetime(today_et.year, today_et.month, today_et.day, 9, 30, 0, tzinfo=ET))
-    if end_time:
-        end_iso = end_time
-    else:
-        end_iso = _iso(datetime(today_et.year, today_et.month, today_et.day, 16, 0, 0, tzinfo=ET))
+    # NYSE hours are only a default for USA. Anywhere else, a missing time stays
+    # blank, so the order-safety checks reject it instead of guessing.
+    start_iso, end_iso = start_time or "", end_time or ""
+    if environment.id == "usa":
+        ET = ZoneInfo("America/New_York")
+        today_et = datetime.now(ET).date()
+        start_iso = start_iso or _iso(datetime(today_et.year, today_et.month, today_et.day, 9, 30, 0, tzinfo=ET))
+        end_iso = end_iso or _iso(datetime(today_et.year, today_et.month, today_et.day, 16, 0, 0, tzinfo=ET))
     uid8 = uuid.uuid4().hex[:8]
 
     try:
-        metadata = await _extract_metadata(code, auth_header=auth_header)
+        metadata = await _extract_metadata(code, environment.id, auth_header=auth_header)
         metadata["legs"] = legs  # user-supplied legs override extracted ones
 
         local_errors = _check_market_data_lifecycle(code)
@@ -1762,17 +1835,22 @@ async def run_resubmit_workflow(
         # Submit via Orchestrator REST API — validates server-side, auto-fix
         # retries on 422 (see _phase_submit)
         strategy_id = None
-        async for event in _phase_submit(
+        # aclosing: if the caller closes this workflow, close the submit phase
+        # right away too, before it can send anything.
+        async with aclosing(_phase_submit(
             code, metadata, start_iso, end_iso, uid8, turn=1,
             account_id=account_id, trader_id=trader_id, supervisor_id=supervisor_id,
             auth_header=auth_header,
+            environment=environment,
             strategy_params=strategy_params,
             validation_profile=validation_profile,
-        ):
-            if event["type"] == "_submit_done":
-                strategy_id = event["strategy_id"] if event["success"] else None
-            else:
-                yield event
+            max_loss_confirmation=max_loss_confirmation,
+        )) as submit_events:
+            async for event in submit_events:
+                if event["type"] == "_submit_done":
+                    strategy_id = event["strategy_id"] if event["success"] else None
+                else:
+                    yield event
 
         if not strategy_id:
             yield {"type": "text_delta", "delta": "Resubmission failed.", "turn": 1}
@@ -1784,6 +1862,8 @@ async def run_resubmit_workflow(
         yield {"type": "turn_complete", "turn": 1, "stop_reason": "end_turn"}
         yield {"type": "done"}
 
+    except GeneratorExit:
+        raise  # the caller closed us; yielding an error here would break that
     except BaseException as exc:
         import traceback
         traceback.print_exc()
@@ -1797,7 +1877,7 @@ def _default_summary(state: dict) -> str:
     return (
         f"Simulation complete. "
         f"Final position: {state.get('position', 0)}. "
-        f"Realized P&L: ${state.get('realized_pnl', 0.0):.2f}. "
+        f"Realized P&L: {format_money(state.get('realized_pnl', 0.0), state.get('currency'))}. "
         f"Total fills: {state.get('total_fills', 0)}. "
         f"Termination: {state.get('termination_type', 'unknown')}."
     )
@@ -1834,5 +1914,5 @@ Rules:
     STOPPED_SYSTEM     → supervisor stopped the strategy as part of a controlled sequence — not an error
     STOPPED_RISK       → a risk limit fired and stopped the strategy — describe which limit from the reason field
     FAILED             → something went wrong — describe the error
-- Realized P&L of $0.00 on an execution strategy (TWAP, peg, etc.) is normal — these strategies are not P&L-seeking.
+- Realized P&L of 0 on an execution strategy (TWAP, peg, etc.) is normal — these strategies are not P&L-seeking.
 - Do not speculate about future activity. The strategy has stopped."""

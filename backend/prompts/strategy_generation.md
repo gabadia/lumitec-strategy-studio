@@ -89,7 +89,7 @@ Market data:
 
 Risk controls:
 - max_position: <value>
-- max_loss: <value>
+- max_loss: <value> (in the instrument's currency)
 - max_active_orders_per_side: <value>
 - max_order_rate_per_second: <value>
 
@@ -240,40 +240,51 @@ The strategy must assume:
 
 ## NAUTILUS PRICE TYPES — MANDATORY CAST
 
-All Nautilus price/quantity fields are `decimal.Decimal`, not `float`:
+Nautilus prices are `Price` objects. They aren't `float` or `Decimal`:
 - `tick.ask_price`, `tick.bid_price`
 - `tick.price` (trade ticks)
 - `bar.close`, `bar.open`, `bar.high`, `bar.low`
-- `event.last_px`, `event.avg_px`
+- `event.last_px` (cast `event.avg_px` too, if you use it)
 
-**Always cast to `float` before arithmetic with floats or `ConfigParams` fields:**
+Arithmetic on them can change type: `Price - float` gives a `float`, but `Price / int` gives a `Decimal`, and `Decimal - float` raises `TypeError`.
+
+**Always cast to `float` before arithmetic:**
 ```python
 # CORRECT
 mid = (float(tick.ask_price) + float(tick.bid_price)) / 2
 price = mid - self.params.offset          # float - float = OK
 
 # WRONG — raises TypeError at runtime
-mid = (tick.ask_price + tick.bid_price) / 2
-price = mid - self.params.offset          # Decimal - float = TypeError
+mid = (tick.ask_price + tick.bid_price) / 2   # Price / int = Decimal
+price = mid - self.params.offset              # Decimal - float = TypeError
 ```
-
-`Price.from_str(str(price))` still works correctly with a Python `float` — the cast to string handles precision.
 
 ---
 
 ## PRICE CONSTRUCTION — MANDATORY FORMAT
 
-**Never pass a raw `float` to `Price()`.** Always use `Price.from_str` with an explicit format string:
+**Never use a fixed number of decimals.** It's different for each instrument. Take it from a live quote for the **same symbol** as the order:
 
 ```python
-# CORRECT — explicit decimal precision
-price = Price.from_str(f"{buy_price:.2f}")
+# CORRECT — decimals come from this symbol's live quote
+quote = self.last_quote(symbol)
+if quote is None:
+    self.observe("No quote — not ordering", context={"symbol": symbol})
+    return
+precision = quote.bid_price.precision
+price = Price.from_str(f"{buy_price:.{precision}f}")
 
-# WRONG — may produce wrong precision or a runtime error
-price = Price(buy_price)
+# WRONG — can round to a wrong or invalid price
+price = Price.from_str(f"{buy_price:.2f}")
+price = Price.from_str(str(buy_price))
+price = Price(buy_price)                  # also needs a precision
 ```
 
-Use the decimal precision that matches the instrument's tick size (usually `:.2f` for equities).
+- Subscribe to quotes for every symbol you send limit orders for, and unsubscribe in `on_stop`. Inside a quote handler, you can use that tick's own `bid_price.precision` for its symbol.
+- **If there's no quote, don't order.** Never guess the decimals.
+- Never take the decimals from the currency, another symbol, a MID bar or a midpoint. A midpoint can have an extra decimal.
+- Precision isn't always the minimum price step, and having a quote doesn't prove it's recent.
+
 This applies to every `submit_limit_order` and any other call that takes a `Price` argument.
 
 ---

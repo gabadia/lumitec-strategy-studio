@@ -116,7 +116,7 @@ def test_extract_metadata_uses_preview_result_not_regex(monkeypatch):
     # resolution now happens server-side.
     _install(monkeypatch, reply=_FakeResponse(200, {"objective": "TARGET_QTY"}))
 
-    metadata = asyncio.run(agent._extract_metadata(ANNOTATED_CODE))
+    metadata = asyncio.run(agent._extract_metadata(ANNOTATED_CODE, "usa"))
 
     assert metadata["objective"] == "TARGET_QTY"
     assert metadata["class_name"] == "Probe"
@@ -125,7 +125,7 @@ def test_extract_metadata_uses_preview_result_not_regex(monkeypatch):
 def test_extract_metadata_objective_is_none_not_fabricated_on_failure(monkeypatch):
     _install(monkeypatch, reply=_FakeResponse(500, {}))
 
-    metadata = asyncio.run(agent._extract_metadata(ANNOTATED_CODE))
+    metadata = asyncio.run(agent._extract_metadata(ANNOTATED_CODE, "usa"))
 
     # Must NOT silently become "SIGNAL_DRIVEN" (the old regex's fallback).
     assert metadata["objective"] is None

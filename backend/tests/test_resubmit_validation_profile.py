@@ -39,7 +39,7 @@ def _install_fakes(monkeypatch):
     async def fake_resolve_claims(request):
         return {"email": "dev@lumitec.com"}
 
-    def fake_resolve_trading_identity(claims):
+    def fake_resolve_trading_identity(claims, environment_id):
         return TradingIdentity(
             account_id="ACC-1", trader_id="TRD-1", supervisor_ids=[SUPERVISOR]
         )
@@ -59,6 +59,7 @@ def _base_body(**overrides):
         "code": "class Config: pass",
         "legs": [],
         "supervisor_id": SUPERVISOR,
+        "environment": "usa",
     }
     body.update(overrides)
     return body

@@ -32,7 +32,8 @@ def make_run(tmp_path, monkeypatch):
 
     def make(events):
         async def build():
-            await main._init_strategy_db(SID, "# code")
+            main._db_path(SID).unlink(missing_ok=True)
+            await main._init_strategy_db(SID, "# code", "usa", "USA-1")
             async with main.aiosqlite.connect(main._db_path(SID)) as db:
                 await db.executemany(
                     "INSERT INTO events (ts, event_type, raw) VALUES (?, ?, ?)",
@@ -84,32 +85,32 @@ def test_missing_fill_quantity_is_not_a_partial_sum(make_run):
 
 def test_realized_drawdown_keeps_zero_and_negative_values(make_run):
     # Skipping zeros would give 20 here (starting from -10) and 0 below.
-    assert make_run([_update(0.0), _update(-10.0), _update(-30.0)])["stats"]["max_drawdown"] == 30.0
-    assert make_run([_update(20.0), _update(0.0), _update(20.0)])["stats"]["max_drawdown"] == 20.0
+    assert make_run([_update(0.0), _update(-10.0), _update(-30.0)])["stats"]["max_drawdown_by_currency"] == {"unlabelled": 30.0}
+    assert make_run([_update(20.0), _update(0.0), _update(20.0)])["stats"]["max_drawdown_by_currency"] == {"unlabelled": 20.0}
 
 
 def test_leg_and_position_pnl_do_not_affect_drawdown(make_run):
     stats = make_run([
         _update(100.0), ("leg.partial", {"realized_pnl": -500.0}),
         ("position.update", {"realized_pnl": -500.0}), _update(100.0)])["stats"]
-    assert stats["max_drawdown"] == 0.0
+    assert stats["max_drawdown_by_currency"] == {"unlabelled": 0.0}
 
 
 def test_total_drawdown_needs_recorded_unrealized_pnl(make_run):
     ctx = make_run([_update(10.0), _update(5.0)])
-    assert ctx["stats"]["max_drawdown"] == 5.0
-    assert ctx["stats"]["max_total_drawdown"] is None
+    assert ctx["stats"]["max_drawdown_by_currency"] == {"unlabelled": 5.0}
+    assert ctx["stats"]["max_total_drawdown_by_currency"] == {"unlabelled": None}
     assert "Max total-P&L drawdown: not available" in main._format_orientation_summary(ctx)
 
     ctx = make_run([_update(10.0), _update(10.0, -40.0)])
-    assert ctx["stats"]["max_drawdown"] == 0.0
-    assert ctx["stats"]["max_total_drawdown"] == 40.0
+    assert ctx["stats"]["max_drawdown_by_currency"] == {"unlabelled": 0.0}
+    assert ctx["stats"]["max_total_drawdown_by_currency"] == {"unlabelled": 40.0}
 
 
 def test_empty_run_reports_missing_data_as_not_available(make_run):
     ctx = make_run([])
     assert ctx["stats"]["total_fills"] == 0 and ctx["stats"]["filled_qty"] == 0
-    assert ctx["stats"]["max_drawdown"] is None
+    assert ctx["stats"]["max_drawdown_by_currency"] == {}
     text = main._format_orientation_summary(ctx)
     for label in ("Avg slippage", "Max realized-P&L drawdown", "Max total-P&L drawdown"):
         assert f"{label}: not available" in text

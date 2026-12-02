@@ -18,6 +18,7 @@ Perform a behavioural and decision-quality analysis of this strategy run. Judge 
 
 **Discipline**
 - Compare recorded behaviour with the limits in the strategy's code. The computed peak order rate uses a rolling 1-second window; explain any difference in how the strategy defines its own rate limit
+- Money limits such as max_loss are in the instrument's currency. Only compare amounts in the same currency. Never convert or combine currencies, or assume dollars
 - Violations or near-violations, and limits that can't be checked from the recorded data
 
 **Overall Decision Quality**

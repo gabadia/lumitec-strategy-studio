@@ -25,7 +25,8 @@ Directory layout (under STRATEGIES_DIR):
   shared/{org_id}/       ← org-shared strategies (read-only via this API)
 
 Run DB layout (under RUNS_DIR):
-  {strategy_id}.db       ← SQLite: events table + meta (code, termination_type, stored_at)
+  {strategy_id}.db       ← SQLite: events table + meta (code, termination_type, stored_at,
+                           environment, supervisor_id)
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ import re
 import sqlite3
 import time
 from collections import Counter
+from contextlib import aclosing
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -62,23 +64,23 @@ from agent import (
     _provider,
     _TERMINAL_EVENTS,
     _resolve_termination_type,
-    ORCHESTRATOR_URL,
     AVAILABLE_MODELS,
     DEFAULT_GENERATE_MODEL,
     DEFAULT_VALIDATE_MODEL,
     DEFAULT_MONITOR_MODEL,
 )
+from environments import Environment, available_environments, get_environment
 from run_facts import build_run_facts
-from run_metrics import compute_run_metrics, format_number
+from run_metrics import UNLABELLED, compute_run_metrics, currency_order, format_money, format_number
 from auth import (
     resolve_claims,
     resolve_claims_and_token_allow_query,
     resolve_trading_identity,
+    trading_identities,
 )
 
 load_dotenv()
 
-SSE_GATEWAY_URL = os.getenv("SSE_GATEWAY_URL", "http://localhost:9001")
 STRATEGY_SERVER_URL = os.getenv("STRATEGY_SERVER_URL", "http://localhost:8001")
 STRATEGY_SERVER_PUBLISH_PATH = os.getenv("STRATEGY_SERVER_PUBLISH_PATH", "/strategies/publish")
 
@@ -150,12 +152,26 @@ _ANALYSIS_PROMPTS: dict[str, dict] = {
 _ID_RE = re.compile(r'^[A-Za-z0-9_\-]{1,64}$')
 _NAME_RE = re.compile(r'^[A-Za-z0-9_]{1,128}$')
 
+# Shared by /ask-run and /analyze-execution
+_CURRENCY_RULES = (
+    "CURRENCY RULES:\n"
+    "- Every amount belongs to one currency. Never convert, add, net, rank or compare amounts in different "
+    "currencies, and never give one combined total or profit verdict for them. Report each currency separately.\n"
+    "- Show the currency code with each amount (for example, CLP 12,345 or USD 5.00). Never use \"$\" and never "
+    "assume USD.\n"
+    "- Never guess a currency from the symbol, environment, account or strategy code. If it isn't recorded "
+    "(\"unlabelled\", null or missing), give a plain number and say its currency wasn't recorded.\n"
+    "- MIXED means legs use different currencies, so that amount has no meaning. Don't use it. Amounts left out for "
+    "this reason make the results incomplete: say how many were left out.\n"
+    "- A price's decimals come from its instrument, not its currency. Never round prices to the currency's decimals.\n"
+)
+
 # Tool definition reused by Anthropic and OpenAI paths
 _QUERY_TOOL_DESC = (
     "Run a read-only SQL SELECT against this strategy's execution event database.\n"
     "Schema:\n"
     "  events(id INTEGER, ts INTEGER -- milliseconds since epoch, event_type TEXT, raw TEXT -- JSON payload)\n"
-    "  meta(key TEXT, value TEXT)    -- keys: strategy_id, code, stored_at, termination_type\n"
+    "  meta(key TEXT, value TEXT)    -- keys: strategy_id, code, stored_at, termination_type, environment, supervisor_id\n"
     "Access JSON fields inside raw with: json_extract(raw, '$.field_name')\n"
     "event_type values are dotted names, e.g. order.initialized, order.accepted, order.fill, "
     "order.canceled, order.cancel_rejected, position.update, strategy.update, "
@@ -280,6 +296,7 @@ async def _get_org_id(request: Request) -> str | None:
 
 class RunStrategyRequest(BaseModel):
     intent: str
+    environment: str              # environment ID; sets the market rules and form defaults
     strategy_name: str | None = None
     existing_code: str | None = None
     workflow_mode: str = "fast"   # "fast" (1→2→5→6) | "full" (1→2→3→4→5→6)
@@ -294,6 +311,7 @@ class SaveStrategyRequest(BaseModel):
 
 class ParseStrategyRequest(BaseModel):
     code: str
+    environment: str              # environment ID; sets the form defaults
 
 
 class ResubmitStrategyRequest(BaseModel):
@@ -301,10 +319,14 @@ class ResubmitStrategyRequest(BaseModel):
     legs: list[dict]
     strategy_params: dict = {}
     monitor_model: str | None = None
-    start_time: str | None = None   # ISO 8601 UTC — if omitted, defaults to NYSE open
-    end_time: str | None = None     # ISO 8601 UTC — if omitted, defaults to NYSE close
+    start_time: str | None = None   # ISO 8601 with time zone — USA defaults to NYSE open; NUAM requires it
+    end_time: str | None = None     # ISO 8601 with time zone — USA defaults to NYSE close; NUAM requires it
+    environment: str                # environment ID ("usa" or "nuam"), never a URL; no default
     supervisor_id: str              # which supervisor to submit to (e.g. "USA-1", "SPAIN-1")
     validation_profile: str = "prod"  # dev-selected validation profile; normalized in agent.py
+    # NUAM only: {"amount", "currency", "symbols"} the trader confirmed.
+    # order_safety.py checks it strictly; it's never sent to the orchestrator.
+    max_loss_confirmation: dict | None = None
 
 
 class PublishStrategyRequest(BaseModel):
@@ -335,30 +357,105 @@ def _db_path(strategy_id: str) -> Path:
     return RUNS_DIR / f"{strategy_id}.db"
 
 
-async def _init_strategy_db(strategy_id: str, code: str) -> None:
-    """Create the run DB and persist the strategy source code before the relay opens."""
+class RunRecordError(Exception):
+    """The run's saved identity doesn't allow this request. Nothing was changed."""
+
+
+def _run_db_uri(strategy_id: str, mode: str) -> str:
+    """SQLite URI. mode=ro never changes the file; mode=rw never creates it."""
+    return f"{_db_path(strategy_id).resolve().as_uri()}?mode={mode}"
+
+
+async def _claim_run(
+    strategy_id: str,
+    environment_id: str,
+    *,
+    supervisor_id: str | None = None,
+    code: str | None = None,
+    is_retry: bool = False,
+) -> None:
+    """Save who owns a run, or raise RunRecordError if it's someone else's.
+
+    Either the event stream (environment only) or the submit (everything) can
+    get here first. One write transaction covers the check and the save, so
+    they can't both claim the run. Saved values are never replaced with
+    different ones, and events are never deleted.
+    """
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    async with aiosqlite.connect(_db_path(strategy_id)) as db:
-        await db.execute(
-            "CREATE TABLE IF NOT EXISTS events ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "ts INTEGER NOT NULL,"
-            "event_type TEXT NOT NULL,"
-            "raw TEXT NOT NULL)"
-        )
-        await db.execute(
-            "CREATE TABLE IF NOT EXISTS meta ("
-            "key TEXT PRIMARY KEY,"
-            "value TEXT NOT NULL)"
-        )
-        # Wipe any events from a previous run with the same strategy_id
-        await db.execute("DELETE FROM events")
-        now = datetime.now(timezone.utc).isoformat()
-        await db.executemany(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-            [("strategy_id", strategy_id), ("code", code), ("stored_at", now)],
-        )
-        await db.commit()
+    async with aiosqlite.connect(_db_path(strategy_id), isolation_level=None) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            await db.execute(
+                "CREATE TABLE IF NOT EXISTS events ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "ts INTEGER NOT NULL,"
+                "event_type TEXT NOT NULL,"
+                "raw TEXT NOT NULL)"
+            )
+            await db.execute(
+                "CREATE TABLE IF NOT EXISTS meta ("
+                "key TEXT PRIMARY KEY,"
+                "value TEXT NOT NULL)"
+            )
+            async with db.execute("SELECT key, value FROM meta") as cur:
+                meta = {row[0]: row[1] for row in await cur.fetchall()}
+            async with db.execute("SELECT 1 FROM events LIMIT 1") as cur:
+                has_events = await cur.fetchone() is not None
+
+            if "environment" not in meta and (meta or has_events):
+                raise RunRecordError("This run's environment wasn't recorded, so it can only be viewed")
+            for key, label, value in (
+                ("environment", "environment", environment_id),
+                ("supervisor_id", "supervisor", supervisor_id),
+            ):
+                if value is not None and meta.get(key, value) != value:
+                    raise RunRecordError(f"This run belongs to {label} '{meta[key]}', not '{value}'")
+            if code is not None and "code" in meta and not is_retry:
+                raise RunRecordError("A run with this ID has already been submitted")
+
+            new = {"environment": environment_id}
+            if supervisor_id is not None:
+                new["supervisor_id"] = supervisor_id
+            if code is not None:
+                new["strategy_id"] = strategy_id
+                new["stored_at"] = datetime.now(timezone.utc).isoformat()
+            await db.executemany("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", list(new.items()))
+            if code is not None:
+                # A retry can send AI-fixed code; keep what was actually sent.
+                await db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('code', ?)", (code,))
+            await db.execute("COMMIT")
+        except BaseException:
+            await db.execute("ROLLBACK")
+            raise
+
+
+async def _init_strategy_db(
+    strategy_id: str, code: str, environment_id: str, supervisor_id: str, *, is_retry: bool = False,
+) -> None:
+    """Save the run record. Call this BEFORE the submit request is sent: the
+    event stream may already be saving events, and those must be kept."""
+    await _claim_run(
+        strategy_id, environment_id, supervisor_id=supervisor_id, code=code, is_retry=is_retry)
+
+
+async def _read_run_source(strategy_id: str) -> dict | None:
+    """Saved environment and supervisor (None for any not recorded), or None
+    if there's no run database."""
+    if not _db_path(strategy_id).exists():
+        return None
+    async with aiosqlite.connect(_run_db_uri(strategy_id, "ro"), uri=True) as db:
+        async with db.execute(
+            "SELECT key, value FROM meta WHERE key IN ('environment', 'supervisor_id')"
+        ) as cur:
+            saved = {row[0]: row[1] for row in await cur.fetchall()}
+    return {"environment": saved.get("environment"), "supervisor_id": saved.get("supervisor_id")}
+
+
+def _pnl_by_currency(metrics: dict, key: str) -> dict[str, float | None]:
+    """One P&L metric for each currency. None means not available; an empty
+    dict means there's no usable P&L at all."""
+    groups = metrics["pnl"]["by_currency"]["value"] or {}
+    return {currency: group[key]["value"] for currency, group in groups.items()}
 
 
 async def _build_run_context(strategy_id: str) -> dict | None:
@@ -366,7 +463,7 @@ async def _build_run_context(strategy_id: str) -> dict | None:
     db_file = _db_path(strategy_id)
     if not db_file.exists():
         return None
-    async with aiosqlite.connect(db_file) as db:
+    async with aiosqlite.connect(_run_db_uri(strategy_id, "ro"), uri=True) as db:
         async with db.execute("SELECT key, value FROM meta") as cur:
             meta = {row[0]: row[1] for row in await cur.fetchall()}
         async with db.execute("SELECT id, ts, event_type, raw FROM events ORDER BY id") as cur:
@@ -380,6 +477,10 @@ async def _build_run_context(strategy_id: str) -> dict | None:
     return {
         "strategy_id": strategy_id,
         "stored_at": meta.get("stored_at", ""),
+        # What was saved with the run, never the environment selected now.
+        # None means not recorded; don't guess it from the ID or account.
+        "environment": meta.get("environment"),
+        "supervisor_id": meta.get("supervisor_id"),
         "termination_type": meta.get("termination_type", "UNKNOWN"),
         "code": meta.get("code", ""),
         "stats": {
@@ -387,9 +488,13 @@ async def _build_run_context(strategy_id: str) -> dict | None:
             # Kept for /run-context callers; all come from `metrics`
             "total_fills": metrics["fills"]["events"]["value"],
             "filled_qty": metrics["fills"]["quantity"]["value"],
-            "avg_slippage": metrics["average_slippage"]["value"],
-            "max_drawdown": metrics["pnl"]["realized_drawdown"]["value"],       # realized P&L only
-            "max_total_drawdown": metrics["pnl"]["total_drawdown"]["value"],
+            # By currency ("unlabelled" = not recorded). There's deliberately no
+            # single number: amounts in different currencies can't be combined.
+            "avg_slippage_by_currency": {
+                c: group["average"] for c, group in (metrics["average_slippage"]["value"] or {}).items()},
+            "max_drawdown_by_currency": _pnl_by_currency(metrics, "realized_drawdown"),  # realized P&L only
+            "max_total_drawdown_by_currency": _pnl_by_currency(metrics, "total_drawdown"),
+            "pnl_events_excluded_mixed": metrics["pnl"]["excluded_mixed"]["value"],
             "event_counts": dict(event_counts),
         },
         "metrics": metrics,
@@ -405,25 +510,52 @@ def _format_termination(ctx: dict) -> str:
     return f"- Termination: {termination}"
 
 
+def _format_run_source(ctx: dict) -> str:
+    environment, supervisor = ctx.get("environment"), ctx.get("supervisor_id")
+    return (
+        f"- Environment: {environment or 'not recorded (do not guess it)'}; "
+        f"supervisor: {supervisor or 'not recorded'}"
+    )
+
+
+def _format_by_currency(values: dict, fmt, note: str, missing: str) -> str:
+    """Each currency's value, or "not available" with the reason."""
+    if all(value is None for value in values.values()):  # also true if empty
+        return f"not available ({missing})"
+
+    def text(currency: str) -> str:
+        label = "no currency" if currency == UNLABELLED else currency
+        value = values[currency]
+        if value is None:
+            return f"{label}: not available"
+        return fmt(value, currency) + (" (no currency)" if currency == UNLABELLED else "")
+
+    return "; ".join(text(c) for c in currency_order(values)) + (f" ({note})" if note else "")
+
+
 def _format_stat_lines(stats: dict) -> list[str]:
     """Stats shared by both prompt builders. Missing data reads "not available", never 0."""
     qty = stats.get("filled_qty")
-    slip = stats.get("avg_slippage")
-    realized_dd = stats.get("max_drawdown")
-    total_dd = stats.get("max_total_drawdown")
+    excluded = stats.get("pnl_events_excluded_mixed", 0)
     lines = [
         f"- Fill events: {stats.get('total_fills', 0)} (one order can have several)",
         "- Filled quantity: " + (format_number(qty) if qty is not None else "not available (a fill has no quantity)"),
-        "- Avg slippage: " + (f"{slip:.4f}" if slip is not None else "not available (not recorded)"),
-        "- Max realized-P&L drawdown: " + (
-            f"${realized_dd:.2f} (recorded updates only; excludes open-position losses)"
-            if realized_dd is not None else "not available (no strategy P&L recorded)"),
-        "- Max total-P&L drawdown: " + (
-            f"${total_dd:.2f} (recorded updates only)"
-            if total_dd is not None
-            else "not available (no non-zero unrealized P&L in strategy events, "
-                 "so total P&L may omit open positions)"),
+        "- Avg slippage: " + _format_by_currency(
+            stats.get("avg_slippage_by_currency", {}),
+            lambda v, c: f"{v:.4f}" + ("" if c == UNLABELLED else f" {c}"),
+            "", "not recorded, or only in mixed currencies"),
+        "- Max realized-P&L drawdown: " + _format_by_currency(
+            stats.get("max_drawdown_by_currency", {}), format_money,
+            "recorded updates only; excludes open-position losses",
+            "no strategy P&L recorded, or only in mixed currencies"),
+        "- Max total-P&L drawdown: " + _format_by_currency(
+            stats.get("max_total_drawdown_by_currency", {}), format_money,
+            "recorded updates only",
+            "no non-zero unrealized P&L in strategy events, so total P&L may omit open positions"),
     ]
+    if excluded:
+        lines.append(f"- P&L events left out (MIXED, or no currency after MIXED): {excluded}. "
+                     "The amounts above are incomplete")
     event_counts = stats.get("event_counts", {})
     if event_counts:
         ordered = sorted(event_counts.items(), key=lambda x: (-x[1], x[0]))
@@ -441,6 +573,7 @@ def _format_context_for_llm(ctx: dict) -> str:
 
     stats = ctx.get("stats", {})
     stat_lines = [
+        _format_run_source(ctx),
         _format_termination(ctx),
         f"- Total events received: {stats.get('total_events', 0)}",
         *_format_stat_lines(stats),
@@ -476,6 +609,7 @@ def _format_orientation_summary(ctx: dict) -> str:
 
     stats = ctx.get("stats", {})
     stat_lines = [
+        _format_run_source(ctx),
         _format_termination(ctx),
         f"- Total events recorded: {stats.get('total_events', 0)}",
         *_format_stat_lines(stats),
@@ -919,13 +1053,11 @@ async def save_strategy(name: str, request: Request, body: SaveStrategyRequest):
 
 
 # ---------------------------------------------------------------------------
-# Execution plane proxy (→ real Orchestrator, API Gateway + Cognito authorizer)
-# Every call forwards the caller's Authorization bearer token unchanged —
-# the orchestrator's own Cognito authorizer + entitlement check is the real
-# enforcement point, not this backend. supervisor_id is required on every
-# call since a strategy could be running on any supervisor the caller
-# submitted it to (USA-1, SPAIN-1, ...) — there is no longer a single
-# fixed default.
+# Execution plane proxy (→ the chosen environment's Orchestrator)
+# Every call names its environment by ID and its supervisor; neither has a
+# default. Studio checks the login, the user's setup and the saved run before
+# forwarding the caller's bearer token unchanged. The orchestrator's own
+# authorizer and entitlement check still make the final decision.
 # ---------------------------------------------------------------------------
 
 def _auth_headers(request: Request) -> dict[str, str]:
@@ -933,10 +1065,71 @@ def _auth_headers(request: Request) -> dict[str, str]:
     return {"Authorization": auth} if auth else {}
 
 
+def _authorize_environment(claims, environment_id: str, supervisor_id: str | None = None):
+    """(environment, identity) for this user, or 422/403."""
+    environment = get_environment(environment_id)
+    identity = resolve_trading_identity(claims, environment.id)
+    if supervisor_id is not None and supervisor_id not in identity.supervisor_ids:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Not set up for supervisor '{supervisor_id}' in environment '{environment.id}' "
+                f"(available: {identity.supervisor_ids})"
+            ),
+        )
+    return environment, identity
+
+
+async def _strategy_url(request: Request, strategy_id: str, environment_id: str, supervisor_id: str) -> str:
+    """Run every check, then return this strategy's orchestrator URL. Call
+    before any upstream request."""
+    claims = await resolve_claims(request)
+    environment, _identity = _authorize_environment(claims, environment_id, supervisor_id)
+    try:
+        saved = await _read_run_source(strategy_id)
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail=f"Couldn't check this run's saved environment: {exc}")
+    if saved is not None:
+        if saved["environment"] is None:
+            raise HTTPException(
+                status_code=409, detail="This run's environment wasn't recorded, so it can only be viewed")
+        if saved["environment"] != environment.id:
+            raise HTTPException(
+                status_code=409,
+                detail=f"This run belongs to environment '{saved['environment']}', not '{environment.id}'")
+        if saved["supervisor_id"] not in (None, supervisor_id):
+            raise HTTPException(
+                status_code=409,
+                detail=f"This run belongs to supervisor '{saved['supervisor_id']}', not '{supervisor_id}'")
+    return (
+        f"{environment.orchestrator_url}/v1/supervisors/{quote(supervisor_id, safe='')}"
+        f"/strategies/{quote(strategy_id, safe='')}"
+    )
+
+
+@app.get("/environments")
+async def list_environments(request: Request):
+    """Environments this user can use, with their account and supervisors.
+    Never returns URLs."""
+    claims = await resolve_claims(request)
+    identities = trading_identities(claims)
+    return {"environments": [
+        {
+            "id": environment.id,
+            "label": environment.label,
+            "account_id": identities[environment.id].account_id,
+            "trader_id": identities[environment.id].trader_id,
+            "supervisor_ids": identities[environment.id].supervisor_ids,
+        }
+        for environment in available_environments().values()
+        if environment.id in identities
+    ]}
+
+
 @app.post("/strategies/{strategy_id}/stop")
-async def api_stop_strategy(strategy_id: str, supervisor_id: str, request: Request):
+async def api_stop_strategy(strategy_id: str, environment: str, supervisor_id: str, request: Request):
     """Stop a running strategy via Orchestrator."""
-    url = f"{ORCHESTRATOR_URL}/v1/supervisors/{supervisor_id}/strategies/{strategy_id}/stop"
+    url = await _strategy_url(request, strategy_id, environment, supervisor_id) + "/stop"
     try:
         async with httpx.AsyncClient() as client:
             response = await client.post(url, headers=_auth_headers(request), timeout=10.0)
@@ -950,9 +1143,9 @@ async def api_stop_strategy(strategy_id: str, supervisor_id: str, request: Reque
 
 
 @app.post("/strategies/{strategy_id}/pause")
-async def api_pause_strategy(strategy_id: str, supervisor_id: str, request: Request):
+async def api_pause_strategy(strategy_id: str, environment: str, supervisor_id: str, request: Request):
     """Pause a running strategy via Orchestrator."""
-    url = f"{ORCHESTRATOR_URL}/v1/supervisors/{supervisor_id}/strategies/{strategy_id}/pause"
+    url = await _strategy_url(request, strategy_id, environment, supervisor_id) + "/pause"
     try:
         async with httpx.AsyncClient() as client:
             response = await client.post(url, headers=_auth_headers(request), timeout=10.0)
@@ -966,9 +1159,9 @@ async def api_pause_strategy(strategy_id: str, supervisor_id: str, request: Requ
 
 
 @app.post("/strategies/{strategy_id}/resume")
-async def api_resume_strategy(strategy_id: str, supervisor_id: str, request: Request):
+async def api_resume_strategy(strategy_id: str, environment: str, supervisor_id: str, request: Request):
     """Resume a paused strategy via Orchestrator."""
-    url = f"{ORCHESTRATOR_URL}/v1/supervisors/{supervisor_id}/strategies/{strategy_id}/resume"
+    url = await _strategy_url(request, strategy_id, environment, supervisor_id) + "/resume"
     try:
         async with httpx.AsyncClient() as client:
             response = await client.post(url, headers=_auth_headers(request), timeout=10.0)
@@ -982,10 +1175,10 @@ async def api_resume_strategy(strategy_id: str, supervisor_id: str, request: Req
 
 
 @app.patch("/strategies/{strategy_id}/params")
-async def api_update_params(strategy_id: str, supervisor_id: str, request: Request):
+async def api_update_params(strategy_id: str, environment: str, supervisor_id: str, request: Request):
     """Update strategy parameters via Orchestrator."""
+    url = await _strategy_url(request, strategy_id, environment, supervisor_id) + "/params"
     body = await request.json()
-    url = f"{ORCHESTRATOR_URL}/v1/supervisors/{supervisor_id}/strategies/{strategy_id}/params"
     try:
         async with httpx.AsyncClient() as client:
             response = await client.patch(url, json=body, headers=_auth_headers(request), timeout=10.0)
@@ -999,9 +1192,9 @@ async def api_update_params(strategy_id: str, supervisor_id: str, request: Reque
 
 
 @app.get("/strategies/{strategy_id}/logs")
-async def api_strategy_logs(strategy_id: str, supervisor_id: str, request: Request, since: str = "1h", n: int = 200):
+async def api_strategy_logs(strategy_id: str, environment: str, supervisor_id: str, request: Request, since: str = "1h", n: int = 200):
     """Proxy strategy container logs from the Orchestrator supervisor API."""
-    url = f"{ORCHESTRATOR_URL}/v1/supervisors/{supervisor_id}/strategies/{strategy_id}/logs"
+    url = await _strategy_url(request, strategy_id, environment, supervisor_id) + "/logs"
     params = {"since": since, "n": min(n, 2000)}
     try:
         async with httpx.AsyncClient() as client:
@@ -1019,9 +1212,9 @@ async def api_strategy_logs(strategy_id: str, supervisor_id: str, request: Reque
 
 
 @app.get("/strategies/{strategy_id}/status")
-async def api_get_status(strategy_id: str, supervisor_id: str, request: Request):
+async def api_get_status(strategy_id: str, environment: str, supervisor_id: str, request: Request):
     """Get strategy status from Orchestrator."""
-    url = f"{ORCHESTRATOR_URL}/v1/supervisors/{supervisor_id}/strategies/{strategy_id}"
+    url = await _strategy_url(request, strategy_id, environment, supervisor_id)
     try:
         async with httpx.AsyncClient() as client:
             response = await client.get(url, headers=_auth_headers(request), timeout=10.0)
@@ -1037,13 +1230,13 @@ async def api_get_status(strategy_id: str, supervisor_id: str, request: Request)
 
 
 # ---------------------------------------------------------------------------
-# SSE relay (→ SSE Gateway port 9001)
+# SSE relay (→ the chosen environment's event stream)
 # ---------------------------------------------------------------------------
 
-async def _iter_gateway_events():
+async def _iter_gateway_events(events_url: str):
     """Yield raw parsed event dicts from a local SSE gateway (HTTP GET,
     text/event-stream) — the order-strategy-system local-dev topology."""
-    gateway_url = f"{SSE_GATEWAY_URL}/stream"
+    gateway_url = f"{events_url.rstrip('/')}/stream"
     async with httpx.AsyncClient() as client:
         async with client.stream(
             "GET",
@@ -1063,7 +1256,7 @@ async def _iter_gateway_events():
                     continue
 
 
-async def _iter_websocket_events(token: str):
+async def _iter_websocket_events(events_url: str, token: str):
     """Yield raw parsed event dicts from the real-time WebSocket fanout
     (lumitec-desk-cloud's Kafka fanout, e.g. wss://events.clouddesk.lumitec.com/).
     Forwards the caller's own verified Cognito token as a `token` query
@@ -1072,8 +1265,8 @@ async def _iter_websocket_events(token: str):
     FanoutServer.onOpen). Matches lumitec-desk-ui's client
     (src/services/sseClient.ts) — plain WebSocket, JSON messages with a
     `type` field."""
-    sep = "&" if "?" in SSE_GATEWAY_URL else "?"
-    ws_url = f"{SSE_GATEWAY_URL}{sep}token={quote(token)}"
+    sep = "&" if "?" in events_url else "?"
+    ws_url = f"{events_url}{sep}token={quote(token)}"
     async with websockets.connect(ws_url, open_timeout=10) as ws:
         async for raw in ws:
             try:
@@ -1083,7 +1276,7 @@ async def _iter_websocket_events(token: str):
 
 
 @app.get("/strategies/{strategy_id}/events")
-async def api_strategy_events(strategy_id: str, request: Request):
+async def api_strategy_events(strategy_id: str, environment: str, request: Request):
     """
     Subscribe to real-time events for a specific strategy, filtered by
     strategy_id, enriched with termination_type on terminal events, and
@@ -1093,35 +1286,33 @@ async def api_strategy_events(strategy_id: str, request: Request):
     already requires, accepted here as a `token` query param since
     EventSource (frontend/src/App.tsx) can't set an Authorization header.
 
-    Upstream source is picked by SSE_GATEWAY_URL's scheme: ws:// or wss://
+    `environment` is required. It's checked against (or saved with) the run
+    BEFORE any stored event is replayed; a mismatch is a 409. The browser
+    opens this before the order is submitted, so it can be the first to save it.
+
+    Upstream source is picked by the events URL's scheme: ws:// or wss://
     connects to the real-time WebSocket fanout (real deployment) — the
     caller's token is forwarded there too, since the fanout enforces its
     own entitlement filtering. http:// or https:// polls a local SSE
     gateway (order-strategy-system local dev) — that gateway has no auth
     concept, so nothing is forwarded on that path.
     """
-    _claims, token = await resolve_claims_and_token_allow_query(request)
-    is_websocket_source = SSE_GATEWAY_URL.startswith(("ws://", "wss://"))
+    claims, token = await resolve_claims_and_token_allow_query(request)
+    selected, _identity = _authorize_environment(claims, environment)
+    try:
+        await _claim_run(strategy_id, selected.id)
+    except RunRecordError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(status_code=503, detail=f"Couldn't open this run's saved data: {exc}")
+    is_websocket_source = selected.events_url.startswith(("ws://", "wss://"))
 
     async def event_stream():
         db = None
         try:
-            # Open (or create) the run DB — may already exist if init_strategy_db fired first
-            RUNS_DIR.mkdir(parents=True, exist_ok=True)
-            db = await aiosqlite.connect(_db_path(strategy_id))
-            await db.execute(
-                "CREATE TABLE IF NOT EXISTS events ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                "ts INTEGER NOT NULL,"
-                "event_type TEXT NOT NULL,"
-                "raw TEXT NOT NULL)"
-            )
-            await db.execute(
-                "CREATE TABLE IF NOT EXISTS meta ("
-                "key TEXT PRIMARY KEY,"
-                "value TEXT NOT NULL)"
-            )
-            await db.commit()
+            # _claim_run created it. mode=rw won't recreate it without its
+            # environment if it's deleted in between.
+            db = await aiosqlite.connect(_run_db_uri(strategy_id, "rw"), uri=True)
 
             # ── Replay stored events first ────────────────────────────────────
             # If the browser reconnects (or opens late), SQLite already has
@@ -1141,7 +1332,10 @@ async def api_strategy_events(strategy_id: str, request: Request):
                 # Strategy already finished — no need to connect to live gateway.
                 return
 
-            event_source = _iter_websocket_events(token) if is_websocket_source else _iter_gateway_events()
+            event_source = (
+                _iter_websocket_events(selected.events_url, token) if is_websocket_source
+                else _iter_gateway_events(selected.events_url)
+            )
             async for event in event_source:
                 # Resolve event type — skip heartbeats and empty events
                 event_type = event.get("event_type") or event.get("type", "")
@@ -1195,24 +1389,22 @@ async def api_strategy_events(strategy_id: str, request: Request):
 @app.post("/parse-strategy")
 async def parse_strategy(body: ParseStrategyRequest, request: Request):
     """Parse legs and ConfigParams from strategy code for the Change Submission form."""
-    return await _parse_submission(body.code, auth_header=request.headers.get("Authorization", ""))
+    environment = get_environment(body.environment)
+    return await _parse_submission(
+        body.code, environment.id, auth_header=request.headers.get("Authorization", ""))
 
 
 @app.post("/resubmit-strategy")
 async def resubmit_strategy(body: ResubmitStrategyRequest, request: Request):
     """Resubmit an existing validated strategy with updated legs and params (skips generation + validation)."""
     claims = await resolve_claims(request)
-    identity = resolve_trading_identity(claims)
-    if body.supervisor_id not in identity.supervisor_ids:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Not entitled to supervisor '{body.supervisor_id}' (entitled: {identity.supervisor_ids})",
-        )
+    environment, identity = _authorize_environment(claims, body.environment, body.supervisor_id)
     auth_header = request.headers.get("Authorization", "")
 
     async def event_stream():
+        saved = False
         try:
-            async for event in run_resubmit_workflow(
+            async with aclosing(run_resubmit_workflow(
                 code=body.code,
                 legs=body.legs,
                 strategy_params=body.strategy_params,
@@ -1223,17 +1415,27 @@ async def resubmit_strategy(body: ResubmitStrategyRequest, request: Request):
                 trader_id=identity.trader_id,
                 supervisor_id=body.supervisor_id,
                 auth_header=auth_header,
+                environment=environment,
                 validation_profile=body.validation_profile,
-            ):
-                # Initialize the run DB immediately when the strategy is accepted by the
-                # Orchestrator — before the browser opens the EventSource relay, ensuring
-                # the DB (with source code) exists when the first events arrive.
-                if event.get("type") == "strategy_submitted":
-                    try:
-                        await _init_strategy_db(event["strategy_id"], body.code)
-                    except Exception as db_exc:
-                        print(f"[db] init failed for {event['strategy_id']}: {db_exc}", flush=True)
-                yield f"data: {json.dumps(event)}\n\n"
+                max_loss_confirmation=body.max_loss_confirmation,
+            )) as workflow:
+                async for event in workflow:
+                    # The workflow is paused here, just before it sends this
+                    # request. If the run can't be saved, leaving this block
+                    # closes the workflow, so the request is never sent.
+                    if event.get("type") == "tool_call" and event.get("name") == "submit_strategy":
+                        sent = event["input"]
+                        try:
+                            await _init_strategy_db(
+                                sent["strategy_id"], sent["code"], environment.id, body.supervisor_id,
+                                is_retry=saved)
+                        except Exception as exc:
+                            print(f"[db] run record failed for {sent['strategy_id']}: {exc}", flush=True)
+                            message = f"This request was not sent because its run record couldn't be saved: {exc}"
+                            yield f"data: {json.dumps({'type': 'error', 'message': message})}\n\n"
+                            return
+                        saved = True
+                    yield f"data: {json.dumps(event)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
         finally:
@@ -1513,12 +1715,14 @@ async def run_strategy(body: RunStrategyRequest, request: Request):
     Accepts a trader intent (and optional pre-loaded strategy code) and streams
     SSE events as Claude autonomously executes the strategy lifecycle via MCP tools.
     """
+    environment = get_environment(body.environment)
     auth_header = request.headers.get("Authorization", "")
 
     async def event_stream():
         try:
             async for event in run_strategy_workflow(
                 intent=body.intent,
+                environment=environment,
                 strategy_name=body.strategy_name,
                 existing_code=body.existing_code,
                 workflow_mode=body.workflow_mode,
@@ -1564,6 +1768,8 @@ async def api_run_facts(strategy_id: str, request: Request):
         raise HTTPException(status_code=404, detail=f"No run data found for strategy '{strategy_id}'")
     return {
         "strategy_id": strategy_id,
+        "environment": ctx["environment"],       # None = not recorded
+        "supervisor_id": ctx["supervisor_id"],
         **build_run_facts(ctx["metrics"], ctx["termination_type"], ctx["code"]),
     }
 
@@ -1595,14 +1801,14 @@ async def list_run_databases():
     for db_file in sorted(RUNS_DIR.glob("*.db")):
         stat = db_file.stat()
         strategy_id = db_file.stem
-        stored_at: str | None = None
+        meta: dict[str, str] = {}
         event_count = 0
         try:
-            async with aiosqlite.connect(db_file) as db:
-                async with db.execute("SELECT value FROM meta WHERE key = 'stored_at'") as cur:
-                    row = await cur.fetchone()
-                    if row:
-                        stored_at = row[0]
+            async with aiosqlite.connect(_run_db_uri(strategy_id, "ro"), uri=True) as db:
+                async with db.execute(
+                    "SELECT key, value FROM meta WHERE key IN ('stored_at', 'environment', 'supervisor_id')"
+                ) as cur:
+                    meta = {row[0]: row[1] for row in await cur.fetchall()}
                 async with db.execute("SELECT COUNT(*) FROM events") as cur:
                     cnt = await cur.fetchone()
                     if cnt:
@@ -1611,7 +1817,9 @@ async def list_run_databases():
             pass
         entries.append({
             "strategy_id": strategy_id,
-            "stored_at": stored_at,
+            "stored_at": meta.get("stored_at"),
+            "environment": meta.get("environment"),       # None = not recorded
+            "supervisor_id": meta.get("supervisor_id"),
             "event_count": event_count,
             "size_bytes": stat.st_size,
         })
@@ -1669,6 +1877,9 @@ async def analyze_execution(body: AnalyzeExecutionRequest):
         "don't recalculate or re-query them. Respect each metric's source and sample size (n).\n"
         "For the position, use position.latest_net_qty. last_position_update_net_qty can be out of date, "
         "and neither shows what happened after the run ended.\n"
+        "For P&L and drawdowns, use pnl.by_currency, and report pnl.excluded_mixed if it isn't 0. "
+        "average_slippage is also grouped by currency. Each symbol's fill prices have their own currency.\n"
+        + _CURRENCY_RULES +
         "Where a metric is not_available, say so and give its reason. Never replace it with 0, an estimate "
         "or a guess. It's fine to leave a requested item unanswered when the data doesn't exist.\n"
         "If a question needs detail the metrics don't cover, use query_events to run SQL SELECT queries. "
@@ -1744,7 +1955,8 @@ async def ask_run(body: AskRunRequest):
         "You have access to the full run context below — events, market data observations, "
         "simulation commentary, and the strategy code. "
         "Answer the user's question concisely and specifically based only on this context. "
-        "If the information is not available in the context, say so clearly.\n\n"
+        "If the information is not available in the context, say so clearly.\n"
+        + _CURRENCY_RULES + "\n"
         "RUN CONTEXT:\n" + body.context
     )
 

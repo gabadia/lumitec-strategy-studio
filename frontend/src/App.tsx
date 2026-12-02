@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { create } from 'zustand'
 import IntentInput from './components/IntentInput'
 import ActivityFeed from './components/ActivityFeed'
@@ -9,10 +9,18 @@ import StrategyLogs from './components/StrategyLogs'
 import StatusStepper from './components/StatusStepper'
 import LoginGate from './components/LoginGate'
 import ClearRunsDialog from './components/ClearRunsDialog'
+import EnvironmentSwitcher from './components/EnvironmentSwitcher'
+import { captureRequestedEnvironment, hasUnsavedCode, switchBlockedReason } from './config/environments'
+import { useEnvironmentStore } from './config/environmentStore'
+import { eventsUrl, stopUrl } from './lib/runUrls'
+import type { MaxLossConfirmation } from './lib/submission'
 import type { ActivityEntry, StrategyRawEvent, StudioEvent, WorkflowStep } from './types'
 import { toolToStep } from './types'
 import { authHeaders, peekIdToken } from './auth/cognito'
 import { useSessionStore } from './auth/sessionStore'
+
+// Before login, which redirects and drops ?env=
+captureRequestedEnvironment()
 
 // ---------------------------------------------------------------------------
 // Global store
@@ -40,11 +48,20 @@ interface StudioState {
   code: string
   savedCode: string          // last persisted version — used to detect unsaved changes
   loadedStrategyName: string | null   // tracks which file code was loaded from
+  // Where the code came from ("file:x", "published:id", "new:1"). Changes when
+  // different code is loaded or generated, but not with Fix Code. The submit
+  // form uses it to know when it's still the same strategy.
+  strategySource: string
   toolsAvailable: string[]
   activeStrategyId: string | null     // set after submit_strategy succeeds
   activeSupervisorId: string | null   // which supervisor that strategy was submitted to
+  activeEnvironmentId: string | null  // which environment that strategy was submitted to
+  // Submitted and still being watched; its ending hasn't arrived. Stays true
+  // after Stop and New Run, which don't close the event stream.
+  awaitingEnd: boolean
   modelSettings: ModelSettings
   pendingSubmission: {
+    class_name: string
     legs: Array<{ leg_id: string; symbol: string; quantity: number; side: string; tif: string }>
     params: Array<{ name: string; type: 'int' | 'float' | 'bool' | 'str'; value: string | number | boolean }>
     isFirstSubmit: boolean
@@ -60,9 +77,12 @@ interface StudioState {
   setCode: (c: string) => void
   setSavedCode: (c: string) => void
   setLoadedStrategyName: (name: string | null) => void
+  setStrategySource: (source: string) => void
   setTools: (t: string[]) => void
   setActiveStrategyId: (id: string | null) => void
   setActiveSupervisorId: (id: string | null) => void
+  setActiveEnvironmentId: (id: string | null) => void
+  setAwaitingEnd: (v: boolean) => void
   setModelSettings: (s: ModelSettings) => void
   setPendingSubmission: (v: StudioState['pendingSubmission']) => void
   reset: () => void
@@ -78,9 +98,12 @@ export const useStore = create<StudioState>((set) => ({
   code: '',
   savedCode: '',
   loadedStrategyName: null,
+  strategySource: 'new:0',
   toolsAvailable: [],
   activeStrategyId: null,
   activeSupervisorId: null,
+  activeEnvironmentId: null,
+  awaitingEnd: false,
   modelSettings: DEFAULT_MODEL_SETTINGS,
   pendingSubmission: null,
 
@@ -103,17 +126,24 @@ export const useStore = create<StudioState>((set) => ({
   setCode: (c) => set({ code: c }),
   setSavedCode: (c) => set({ savedCode: c }),
   setLoadedStrategyName: (name) => set({ loadedStrategyName: name }),
+  setStrategySource: (source) => set({ strategySource: source }),
   setTools: (t) => set({ toolsAvailable: t }),
   setActiveStrategyId: (id) => set({ activeStrategyId: id }),
   setActiveSupervisorId: (id) => set({ activeSupervisorId: id }),
+  setActiveEnvironmentId: (id) => set({ activeEnvironmentId: id }),
+  setAwaitingEnd: (v) => set({ awaitingEnd: v }),
   setModelSettings: (s) => set({ modelSettings: s }),
   setPendingSubmission: (v) => set({ pendingSubmission: v }),
-  reset: () => set({ isRunning: false, step: 'idle', activity: [], strategyEvents: [], code: '', savedCode: '', loadedStrategyName: null, activeStrategyId: null, activeSupervisorId: null, pendingSubmission: null }),
+  reset: () => set({ isRunning: false, step: 'idle', activity: [], strategyEvents: [], code: '', savedCode: '', loadedStrategyName: null, activeStrategyId: null, activeSupervisorId: null, activeEnvironmentId: null, pendingSubmission: null }),
 }))
 
 // ---------------------------------------------------------------------------
 // Streaming fetch helper
 // ---------------------------------------------------------------------------
+
+let newStrategyCount = 0
+/** A source for code that isn't from a file or the registry. */
+const newStrategySource = () => `new:${++newStrategyCount}`
 
 let entryId = 0
 const nextId = () => String(++entryId)
@@ -122,6 +152,7 @@ async function streamResubmit(
   code: string,
   legs: object[],
   strategyParams: Record<string, unknown>,
+  environmentId: string,
   supervisorId: string,
   onEvent: (event: StudioEvent) => void,
   signal: AbortSignal,
@@ -129,6 +160,7 @@ async function streamResubmit(
   startTime?: string,
   endTime?: string,
   validationProfile?: string,
+  maxLossConfirmation?: MaxLossConfirmation,
 ) {
   const response = await fetch('/api/resubmit-strategy', {
     method: 'POST',
@@ -137,11 +169,13 @@ async function streamResubmit(
       code,
       legs,
       strategy_params: strategyParams,
+      environment: environmentId,
       supervisor_id: supervisorId,
       monitor_model: monitorModel,
       ...(startTime ? { start_time: startTime } : {}),
       ...(endTime   ? { end_time:   endTime   } : {}),
       ...(validationProfile ? { validation_profile: validationProfile } : {}),
+      ...(maxLossConfirmation ? { max_loss_confirmation: maxLossConfirmation } : {}),
     }),
     signal,
   })
@@ -167,6 +201,7 @@ async function streamResubmit(
 
 async function streamWorkflow(
   intent: string,
+  environmentId: string,
   onEvent: (event: StudioEvent) => void,
   signal: AbortSignal,
   strategyName?: string,
@@ -179,6 +214,7 @@ async function streamWorkflow(
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({
       intent,
+      environment: environmentId,
       ...(strategyName ? { strategy_name: strategyName } : {}),
       ...(existingCode ? { existing_code: existingCode } : {}),
       ...(workflowMode ? { workflow_mode: workflowMode } : {}),
@@ -223,9 +259,10 @@ const nextStrategyEventId = () => String(++strategyEventId)
 
 export default function App() {
   const {
-    isRunning, step, code, modelSettings, activeStrategyId, activeSupervisorId,
+    isRunning, step, code, savedCode, loadedStrategyName, modelSettings,
+    activeStrategyId, activeSupervisorId, activeEnvironmentId, awaitingEnd, setActiveEnvironmentId, setAwaitingEnd,
     setRunning, setStep, addActivity, updateLastActivity, addStrategyEvent, clearStrategyEvents,
-    setCode, setSavedCode, setLoadedStrategyName, setTools, setActiveStrategyId, setActiveSupervisorId, setModelSettings, setPendingSubmission, reset,
+    setCode, setSavedCode, setLoadedStrategyName, setStrategySource, setTools, setActiveStrategyId, setActiveSupervisorId, setModelSettings, setPendingSubmission, reset,
   } = useStore()
   const abortRef = useRef<AbortController | null>(null)
   const eventSourceRef = useRef<EventSource | null>(null)
@@ -235,20 +272,26 @@ export default function App() {
   const liveTextIdRef = useRef<string | null>(null)
   const liveTextTurnRef = useRef<number | null>(null)
 
-  const openStrategyEventSource = useCallback((strategyId: string) => {
+  const environments = useEnvironmentStore()
+  const loadEnvironments = environments.load
+  const loginStatus = useSessionStore((s) => s.status)
+  useEffect(() => {
+    if (loginStatus === 'authenticated') void loadEnvironments()
+  }, [loginStatus, loadEnvironments])
+
+  const openStrategyEventSource = useCallback((strategyId: string, environmentId: string) => {
     // Close any existing connection
     if (eventSourceRef.current) {
       eventSourceRef.current.close()
       eventSourceRef.current = null
     }
+    setAwaitingEnd(false)
     clearStrategyEvents()
 
     // EventSource can't set an Authorization header, so the same Cognito
     // token authHeaders() sends elsewhere goes as a query param instead —
     // the backend requires it (see backend/main.py's api_strategy_events).
-    const token = peekIdToken()
-    const url = `/api/strategies/${strategyId}/events${token ? `?token=${encodeURIComponent(token)}` : ''}`
-    const es = new EventSource(url)
+    const es = new EventSource(eventsUrl(strategyId, environmentId, peekIdToken()))
     eventSourceRef.current = es
 
     // RAF batching: buffer incoming events and flush into the store at most once per frame
@@ -268,6 +311,7 @@ export default function App() {
         terminalPending = null
         es.close()
         eventSourceRef.current = null
+        setAwaitingEnd(false)
       }
     }
 
@@ -278,6 +322,7 @@ export default function App() {
         if (eventType === 'stream_end' || eventType === 'relay_error') {
           es.close()
           eventSourceRef.current = null
+          setAwaitingEnd(false)
           return
         }
         const terminationType = raw.termination_type as 'COMPLETED' | 'EXPIRED' | 'STOPPED' | 'FAILED' | undefined
@@ -304,8 +349,21 @@ export default function App() {
     // auto-reconnect. Transient drops (network hiccup, server restart) recover
     // automatically. The stream_end / flushBuffer paths still close explicitly
     // when a terminal event or clean shutdown is received.
-    es.onerror = () => { /* let browser reconnect */ }
-  }, [clearStrategyEvents, setStep, setRunning])
+    es.onerror = () => {
+      // CONNECTING means the browser is reconnecting by itself. CLOSED means it
+      // gave up, such as after a refused request (wrong environment, no access).
+      // That isn't an ending: only a terminal event ends a run.
+      if (es.readyState !== EventSource.CLOSED || eventSourceRef.current !== es) return
+      eventSourceRef.current = null
+      setAwaitingEnd(false)
+      setLeftPanel('activity')  // the events panel is showing, so this would be hidden
+      addActivity({
+        id: nextId(), type: 'error', timestamp: Date.now(),
+        content: `Live events for ${strategyId} couldn't be opened, so new events aren't being saved. ` +
+          'If the strategy was submitted, it may still be running.',
+      })
+    }
+  }, [clearStrategyEvents, setStep, setRunning, setAwaitingEnd, addActivity])
 
   // Load a strategy into the editor without running
   const handleLoad = useCallback(async (strategyName: string) => {
@@ -314,7 +372,8 @@ export default function App() {
     setCode(d.code)
     setSavedCode(d.code)
     setLoadedStrategyName(strategyName)
-  }, [setCode, setSavedCode, setLoadedStrategyName])
+    setStrategySource(`file:${strategyName}`)
+  }, [setCode, setSavedCode, setLoadedStrategyName, setStrategySource])
 
   // Pull a published agent's source into the editor as an unsaved local copy —
   // not linked to a local file, so Save As / Publish name it explicitly.
@@ -325,6 +384,7 @@ export default function App() {
     const src: string = d.code ?? ''
     if (!src) throw new Error('no inline source for this agent')
     setCode(src)
+    setStrategySource(`published:${strategyId}`)
     setSavedCode('')
     setLoadedStrategyName(null)
     setRightPanel('code')
@@ -336,6 +396,18 @@ export default function App() {
     existingCode?: string,
     workflowMode?: string,
   ) => {
+    const environmentId = useEnvironmentStore.getState().active?.id
+    if (!environmentId) {
+      setLeftPanel('activity')
+      addActivity({
+        id: nextId(), type: 'error', timestamp: Date.now(),
+        content: 'Choose an environment at the top of the page before running.',
+      })
+      return
+    }
+    // Fix Code sends existing code with no name, so it's still the same strategy
+    if (!existingCode) setStrategySource(newStrategySource())
+    else if (strategyName) setStrategySource(`file:${strategyName}`)
     reset()
     liveTextIdRef.current = null
     liveTextTurnRef.current = null
@@ -401,12 +473,6 @@ export default function App() {
             codeBuffer = code
             setCode(codeBuffer)
           }
-          // Open SSE event stream as soon as we know the strategy_id — before the HTTP submit fires
-          if (event.name === 'submit_strategy' && inp.strategy_id) {
-            setStep('monitoring')
-            setLeftPanel('events')
-            openStrategyEventSource(inp.strategy_id as string)
-          }
           addActivity({ id: nextId(), type: 'tool_call', timestamp: ts, toolName: event.name, toolInput: event.input, turn: event.turn })
           break
         }
@@ -423,11 +489,6 @@ export default function App() {
           addActivity({ id: nextId(), type: 'tool_error', timestamp: ts, toolName: event.name, toolError: event.error, durationMs: event.duration_ms, turn: event.turn })
           break
 
-        case 'strategy_submitted':
-          setActiveStrategyId(event.strategy_id)
-          // EventSource already opened on tool_call — don't reopen
-          break
-
         case 'rate_limit_retry':
           addActivity({ id: nextId(), type: 'rate_limit_retry', timestamp: ts, content: event.message })
           break
@@ -436,7 +497,7 @@ export default function App() {
           // Strategy generated + validated — store the code and hand legs/params to the UI
           setCode(event.code)
           setSavedCode(event.code)
-          setPendingSubmission({ legs: event.legs, params: event.params, isFirstSubmit: true })
+          setPendingSubmission({ class_name: event.class_name, legs: event.legs, params: event.params, isFirstSubmit: true })
           break
 
         case 'turn_complete':
@@ -479,7 +540,7 @@ export default function App() {
     }
 
     try {
-      await streamWorkflow(intent, handleEvent, abortRef.current.signal, strategyName, existingCode, workflowMode, modelSettings)
+      await streamWorkflow(intent, environmentId, handleEvent, abortRef.current.signal, strategyName, existingCode, workflowMode, modelSettings)
     } catch (err: unknown) {
       if (err instanceof Error && err.name !== 'AbortError') {
         setStep('error')
@@ -500,14 +561,15 @@ export default function App() {
     // will close the EventSource once strategy.stopped arrives.
     setRunning(false)
     setStep('done')   // keep 'done' so the post-run panel stays visible
-    const { activeStrategyId, activeSupervisorId } = useStore.getState()
-    if (activeStrategyId && activeSupervisorId) {
-      fetch(`/api/strategies/${activeStrategyId}/stop?supervisor_id=${encodeURIComponent(activeSupervisorId)}`, {
+    // The environment this run was submitted to, saved with it
+    const { activeStrategyId, activeSupervisorId, activeEnvironmentId } = useStore.getState()
+    if (activeStrategyId && activeSupervisorId && activeEnvironmentId) {
+      fetch(stopUrl(activeStrategyId, activeEnvironmentId, activeSupervisorId), {
         method: 'POST',
         headers: authHeaders(),
       }).catch((err) => console.error('[stop-strategy] failed:', err))
     } else {
-      console.warn('[stop] no activeStrategyId/activeSupervisorId — stop_strategy not called')
+      console.warn('[stop] no active strategy, supervisor or environment — stop_strategy not called')
     }
   }, [setRunning, setStep])
 
@@ -518,15 +580,21 @@ export default function App() {
     supervisorId: string,
     startTime?: string,
     endTime?: string,
+    maxLossConfirmation?: MaxLossConfirmation,
   ) => {
     if (!currentCode) {
       console.error('[resubmit] no code — aborting')
       return
     }
+    const environmentId = useEnvironmentStore.getState().active?.id
+    if (!environmentId) {
+      console.error('[resubmit] no environment chosen — aborting')
+      return
+    }
     // Clear activity feed and refs without wiping code
     liveTextIdRef.current = null
     liveTextTurnRef.current = null
-    useStore.setState({ activity: [], activeStrategyId: null })
+    useStore.setState({ activity: [], activeStrategyId: null, activeSupervisorId: null, activeEnvironmentId: null })
     setRunning(true)
     setStep('submitting')
     setCode(currentCode)
@@ -561,7 +629,7 @@ export default function App() {
           if (event.name === 'submit_strategy' && inp.strategy_id) {
             setStep('monitoring')
             setLeftPanel('events')
-            openStrategyEventSource(inp.strategy_id as string)
+            openStrategyEventSource(inp.strategy_id as string, environmentId)
           }
           addActivity({ id: nextId(), type: 'tool_call', timestamp: ts, toolName: event.name, toolInput: event.input, turn: event.turn })
           break
@@ -572,6 +640,9 @@ export default function App() {
         case 'strategy_submitted':
           setActiveStrategyId(event.strategy_id)
           setActiveSupervisorId(supervisorId)
+          setActiveEnvironmentId(environmentId)
+          // Null if the ending already arrived, or the stream was refused
+          setAwaitingEnd(eventSourceRef.current !== null)
           // EventSource already opened on tool_call — don't reopen
           break
         case 'turn_complete':
@@ -594,7 +665,7 @@ export default function App() {
     }
 
     try {
-      await streamResubmit(currentCode, legs, strategyParams, supervisorId, handleEvent, abortRef.current.signal, undefined, startTime, endTime, modelSettings.validationProfile)
+      await streamResubmit(currentCode, legs, strategyParams, environmentId, supervisorId, handleEvent, abortRef.current.signal, undefined, startTime, endTime, modelSettings.validationProfile, maxLossConfirmation)
     } catch (err: unknown) {
       if (err instanceof Error && err.name !== 'AbortError') {
         setStep('error')
@@ -603,13 +674,14 @@ export default function App() {
     } finally {
       if (!useStore.getState().activeStrategyId) setRunning(false)
     }
-  }, [reset, setRunning, setStep, setCode, setActiveStrategyId, setActiveSupervisorId, openStrategyEventSource, addActivity, updateLastActivity, modelSettings])
+  }, [reset, setRunning, setStep, setCode, setActiveStrategyId, setActiveSupervisorId, setActiveEnvironmentId, setAwaitingEnd, openStrategyEventSource, addActivity, updateLastActivity, modelSettings])
 
   const email = useSessionStore((s) => s.email)
   const logout = useSessionStore((s) => s.logout)
   const [showClearRuns, setShowClearRuns] = useState(false)
   // Only for viewing in Run Q&A; never used by Stop, Logs or live events
   const [pastRunId, setPastRunId] = useState<string | null>(null)
+  const [analysisBusy, setAnalysisBusy] = useState(false)
 
   return (
     <LoginGate>
@@ -622,6 +694,17 @@ export default function App() {
       }}>
         <img src="/lumitecLargeLogo.jpeg" alt="Lumitec" style={{ height: 28, objectFit: 'contain' }} />
         <span style={{ color: 'var(--text-dim)', fontWeight: 400 }}>Agent Studio</span>
+        <EnvironmentSwitcher
+          status={environments.status}
+          error={environments.error}
+          available={environments.available}
+          active={environments.active}
+          problem={environments.problem}
+          blockedReason={switchBlockedReason({ isRunning, awaitingEnd, analysisBusy })}
+          unsavedCode={hasUnsavedCode(code, savedCode, loadedStrategyName)}
+          onRetry={() => void environments.load()}
+          onChoose={environments.choose}
+        />
         <div style={{ flex: 1 }} />
         <button
           onClick={() => setShowClearRuns(true)}
@@ -633,7 +716,7 @@ export default function App() {
         <StatusStepper step={step} />
         {!isRunning && step !== 'idle' && (
           <button
-            onClick={() => reset()}
+            onClick={() => { reset(); setStrategySource(newStrategySource()) }}
             style={{ marginLeft: 8, padding: '3px 10px', background: 'var(--surface-2)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text-dim)', fontSize: 11, cursor: 'pointer' }}
           >
             ↺ New Run
@@ -659,7 +742,7 @@ export default function App() {
         )}
       </header>
 
-      <IntentInput onRun={handleRun} onLoad={handleLoad} onOpenPublished={handleOpenPublished} onStop={handleStop} onResubmit={handleResubmit} isRunning={isRunning} editorCode={code} modelSettings={modelSettings} onModelSettingsChange={setModelSettings} />
+      <IntentInput environment={environments.active} onRun={handleRun} onLoad={handleLoad} onOpenPublished={handleOpenPublished} onStop={handleStop} onResubmit={handleResubmit} isRunning={isRunning} editorCode={code} modelSettings={modelSettings} onModelSettingsChange={setModelSettings} />
 
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
         <div style={{ width: '45%', borderRight: '1px solid var(--border)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
@@ -697,9 +780,10 @@ export default function App() {
               pastRunId={pastRunId}
               onPastRunChange={setPastRunId}
               modelSettings={modelSettings}
+              onBusyChange={setAnalysisBusy}
             />
           ) : (
-            <StrategyLogs strategyId={activeStrategyId} supervisorId={activeSupervisorId} />
+            <StrategyLogs strategyId={activeStrategyId} environmentId={activeEnvironmentId} supervisorId={activeSupervisorId} />
           )}
         </div>
       </div>

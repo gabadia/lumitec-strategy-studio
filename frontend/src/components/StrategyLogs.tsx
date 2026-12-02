@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { authHeaders } from '../auth/cognito'
+import { logsUrl } from '../lib/runUrls'
 
 const ANSI_RE = /\x1b\[[0-9;]*m/g
 const SINCE_OPTIONS = ['15m', '1h', '4h', '24h'] as const
@@ -7,10 +8,11 @@ type Since = typeof SINCE_OPTIONS[number]
 
 interface Props {
   strategyId: string | null
+  environmentId: string | null
   supervisorId: string | null
 }
 
-export default function StrategyLogs({ strategyId, supervisorId }: Props) {
+export default function StrategyLogs({ strategyId, environmentId, supervisorId }: Props) {
   const [lines, setLines] = useState<string[]>([])
   const [since, setSince] = useState<Since>('1h')
   const [loading, setLoading] = useState(false)
@@ -20,7 +22,7 @@ export default function StrategyLogs({ strategyId, supervisorId }: Props) {
   const abortRef = useRef<AbortController | null>(null)
 
   const fetchLogs = useCallback(async (sinceVal: Since) => {
-    if (!strategyId || !supervisorId) return
+    if (!strategyId || !environmentId || !supervisorId) return
     abortRef.current?.abort()
     const ctrl = new AbortController()
     abortRef.current = ctrl
@@ -32,7 +34,7 @@ export default function StrategyLogs({ strategyId, supervisorId }: Props) {
 
     try {
       const r = await fetch(
-        `/api/strategies/${encodeURIComponent(strategyId)}/logs?since=${sinceVal}&n=200&supervisor_id=${encodeURIComponent(supervisorId)}`,
+        logsUrl(strategyId, environmentId, supervisorId, sinceVal),
         { headers: authHeaders(), signal: ctrl.signal }
       )
 
@@ -65,7 +67,7 @@ export default function StrategyLogs({ strategyId, supervisorId }: Props) {
     } finally {
       setLoading(false)
     }
-  }, [strategyId, supervisorId])
+  }, [strategyId, environmentId, supervisorId])
 
   // Fetch on mount / when strategyId or since changes
   useEffect(() => {

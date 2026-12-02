@@ -10,12 +10,16 @@ Rules:
   position timing; `ts` (Studio receipt, ms) only for gaps between received
   events. The two clocks can differ by seconds.
 - Prices and positions are per symbol; combining symbols is meaningless.
+- Money is grouped by currency, and never converted or added across currencies.
+  Amounts with no known currency go in their own "unlabelled" group. MIXED
+  amounts (legs in different currencies) are excluded and counted.
 """
 from __future__ import annotations
 
 import ast
 import statistics
 from collections import Counter, defaultdict
+from decimal import ROUND_HALF_UP, Decimal
 
 FILL_EVENT_TYPES = {"order.fill", "order.filled", "order_filled"}
 
@@ -35,6 +39,16 @@ _ORDER_EVENT_KINDS = {
 _SIDES = {"1": "buy", "1.0": "buy", "BUY": "buy", "2": "sell", "2.0": "sell", "SELL": "sell"}
 _MIN_NS = 1e17              # anything smaller isn't epoch nanoseconds; don't guess its unit
 _LONG_GAP_MS = 10_000
+
+MIXED = "MIXED"             # sent by the supervisor when legs use different currencies
+UNLABELLED = "unlabelled"   # no currency recorded; never guessed
+
+# Decimals shown for each currency. They're for amounts, never for prices: a
+# CLP amount has 0, but a CLP price can have 3. Must match desk-ui (Intl).
+_CURRENCY_DECIMALS = {
+    "ARS": 2, "BRL": 2, "CAD": 2, "CHF": 2, "CLF": 4, "CLP": 0, "COP": 0,
+    "EUR": 2, "GBP": 2, "JPY": 0, "MXN": 2, "PEN": 2, "USD": 2,
+}
 
 
 # ── Shared helpers ───────────────────────────────────────────────────────
@@ -56,6 +70,25 @@ def format_number(value: float) -> str:
     """Plain number with thousands separators and no scientific notation."""
     text = f"{value:,.6f}".rstrip("0").rstrip(".")
     return "0" if text == "-0" else text
+
+
+def format_money(value: float, currency: str | None) -> str:
+    """An amount in its own currency, such as "CLP 12,345" or "-USD 5.00".
+    With no currency, it's a plain number. Never assumes "$" or USD."""
+    if not currency or currency in (UNLABELLED, MIXED):
+        prefix, decimals = "", 2
+    elif currency in _CURRENCY_DECIMALS:
+        prefix, decimals = f"{currency} ", _CURRENCY_DECIMALS[currency]
+    else:
+        return f"{value:,.8f}".rstrip("0").rstrip(".") + f" {currency}"
+    # repr() rounds the number as it's written, like Intl: 1.005 -> 1.01
+    amount = Decimal(repr(float(value))).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    return f"{'-' if amount < 0 else ''}{prefix}{abs(amount):,.{decimals}f}"
+
+
+def currency_order(currencies) -> list[str]:
+    """Currencies by code, then the unlabelled group."""
+    return sorted(currencies, key=lambda c: (c == UNLABELLED, c))
 
 
 def code_default(code: str, name: str) -> float | None:
@@ -105,6 +138,14 @@ def _num(value: float, places: int = 6) -> float:
 def _order(payload: dict) -> dict:
     order = payload.get("order")
     return order if isinstance(order, dict) and order else payload
+
+
+def _currency(*values) -> str | None:
+    """The first usable currency code, or None."""
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip().upper()
+    return None
 
 
 def _event_ns(raw: dict) -> float | None:
@@ -398,45 +439,46 @@ def _fill_metrics(rows: list[dict]) -> dict:
             result["by_symbol"] = _missing("at least one fill has no usable symbol, side, quantity or price")
             return result
         s = by_symbol.setdefault(str(symbol), {
-            "buy_qty": 0.0, "sell_qty": 0.0, "buy_value": 0.0, "sell_value": 0.0})
+            "buy_qty": 0.0, "sell_qty": 0.0, "buy_value": 0.0, "sell_value": 0.0, "currencies": set()})
+        s["currencies"].add(_currency(order.get("currency"), payload.get("currency")))
         s[f"{side}_qty"] += last_qty
         s[f"{side}_value"] += last_qty * last_px
 
     if not fills:
         result["by_symbol"] = _missing("no fills recorded")
         return result
-    result["by_symbol"] = _metric({
-        symbol: {
+    def summary(s: dict) -> dict:
+        known = s["currencies"] - {None}
+        mixed = len(known) > 1 or MIXED in known
+
+        def average(side: str) -> float | None:
+            return _num(s[f"{side}_value"] / s[f"{side}_qty"]) if s[f"{side}_qty"] and not mixed else None
+
+        result = {
             "buy_qty": _num(s["buy_qty"]),
-            "buy_avg_price": _num(s["buy_value"] / s["buy_qty"]) if s["buy_qty"] else None,
+            "buy_avg_price": average("buy"),
             "sell_qty": _num(s["sell_qty"]),
-            "sell_avg_price": _num(s["sell_value"] / s["sell_qty"]) if s["sell_qty"] else None,
+            "sell_avg_price": average("sell"),
             "net_qty_from_fills": _num(s["buy_qty"] - s["sell_qty"]),
-        } for symbol, s in sorted(by_symbol.items())
-    }, "fill side, quantity and price; avg price is null when that side has no fills", len(fills))
+            # Only when every fill has the same one
+            "currency": next(iter(known)) if len(s["currencies"]) == 1 and known and not mixed else None,
+        }
+        if mixed:
+            result["avg_price_not_available"] = "fills are in more than one currency"
+        return result
+
+    result["by_symbol"] = _metric(
+        {symbol: summary(s) for symbol, s in sorted(by_symbol.items())},
+        "fill side, quantity, price and currency; avg price is null when that side has no fills, or the "
+        "symbol's fills are in more than one currency; currency is null unless every fill has the same one",
+        len(fills))
     return result
 
 
-def _pnl_metrics(rows: list[dict]) -> dict:
-    # Strategy-level events only: leg and position P&L are different series.
-    realized: list[float] = []
-    total: list[float] = []
-    unrealized: list[float] = []
-    for row in rows:
-        if not row["event_type"].startswith("strategy."):
-            continue
-        data = event_payload(row["raw"])
-        pnl = to_float(data.get("realized_pnl"))
-        if pnl is None:
-            pnl = to_float(data.get("pnl"))
-        if pnl is not None:
-            realized.append(pnl)
-        for key, series in (("total_pnl", total), ("unrealized_pnl", unrealized)):
-            value = to_float(data.get(key))
-            if value is not None:
-                series.append(value)
-
-    source = "strategy-level events; recorded updates only"
+def _pnl_group(series: dict[str, list[float]]) -> dict:
+    """P&L metrics for one currency."""
+    realized, unrealized, total = series["realized"], series["unrealized"], series["total"]
+    source = "strategy-level events in this currency; recorded updates only"
     no_realized = _missing("no strategy-level realized P&L recorded")
     result = {
         "last_realized": _metric(_num(realized[-1]), source, len(realized)) if realized else no_realized,
@@ -456,6 +498,83 @@ def _pnl_metrics(rows: list[dict]) -> dict:
             "so total P&L may omit open positions")
         result.update(last_unrealized=missing, last_total=missing, total_drawdown=missing)
     return result
+
+
+def _pnl_metrics(rows: list[dict]) -> dict:
+    """Strategy-level P&L for each currency.
+
+    Uses strategy events only: leg and position P&L are different series, and
+    one leg's currency can't label the whole strategy. A missing currency
+    means the last one a strategy event reported. After MIXED that could
+    mislabel mixed amounts, so those are excluded until a currency is reported
+    again. Amounts before the first known currency stay unlabelled.
+    """
+    groups: dict[str, dict[str, list[float]]] = {}
+    current: str | None = None
+    events = excluded = 0
+
+    for row in rows:
+        if not row["event_type"].startswith("strategy."):
+            continue
+        data = event_payload(row["raw"])
+        current = _currency(data.get("currency")) or current
+        realized = to_float(data.get("realized_pnl"))
+        values = {
+            "realized": realized if realized is not None else to_float(data.get("pnl")),
+            "unrealized": to_float(data.get("unrealized_pnl")),
+            "total": to_float(data.get("total_pnl")),
+        }
+        if all(value is None for value in values.values()):
+            continue
+        events += 1
+        if current == MIXED:
+            excluded += 1
+            continue
+        series = groups.setdefault(current or UNLABELLED, {"realized": [], "unrealized": [], "total": []})
+        for name, value in values.items():
+            if value is not None:
+                series[name].append(value)
+
+    if groups:
+        by_currency = _metric(
+            {currency: _pnl_group(groups[currency]) for currency in currency_order(groups)},
+            "strategy-level P&L events, grouped by currency; never add or compare amounts across currencies",
+            events - excluded)
+    elif excluded:
+        by_currency = _missing("every strategy-level P&L event was MIXED, or had no currency after MIXED")
+    else:
+        by_currency = _missing("no strategy-level P&L recorded")
+    return {
+        "by_currency": by_currency,
+        "excluded_mixed": _metric(
+            excluded, "strategy-level P&L events left out because they were MIXED, or had no currency after MIXED",
+            events),
+    }
+
+
+def _slippage_metric(rows: list[dict]) -> dict:
+    """Average slippage for each currency, using each event's own currency."""
+    groups: dict[str, list[float]] = defaultdict(list)
+    excluded = 0
+    for row in rows:
+        payload = event_payload(row["raw"])
+        value = to_float(payload.get("slippage"))
+        if value is None:
+            continue
+        currency = _currency(payload.get("currency"), _order(payload).get("currency"))
+        if currency == MIXED:
+            excluded += 1
+        else:
+            groups[currency or UNLABELLED].append(value)
+
+    if groups:
+        result = _metric(
+            {c: {"average": _num(sum(groups[c]) / len(groups[c])), "n": len(groups[c])}
+             for c in currency_order(groups)},
+            "recorded slippage fields, grouped by the event's own currency", sum(map(len, groups.values())))
+    else:
+        result = _missing("every slippage value was MIXED" if excluded else "no slippage recorded")
+    return {**result, "excluded_mixed": excluded}
 
 
 def _ending(rows: list[dict], terminal_types: set[str]) -> tuple[dict, dict | None]:
@@ -669,7 +788,6 @@ def compute_run_metrics(rows: list[dict], terminal_types: set[str]) -> dict:
     orders, order_timing = _order_metrics(rows)
     ending, terminal = _ending(rows, terminal_types)
 
-    slippages = [v for v in (to_float(event_payload(r["raw"]).get("slippage")) for r in rows) if v is not None]
     bars = sum("bar" in r["event_type"].lower().replace("_", ".").split(".") for r in rows)
     return {
         "events": {"count": len(rows), "last_event_id": rows[-1]["id"] if rows else None},
@@ -683,9 +801,7 @@ def compute_run_metrics(rows: list[dict], terminal_types: set[str]) -> dict:
         "order_timing": order_timing,
         "event_stream": _stream_metrics(rows),
         "reasoning": _reasoning_metrics(rows),
-        "average_slippage": (
-            _metric(_num(sum(slippages) / len(slippages)), "recorded slippage fields", len(slippages))
-            if slippages else _missing("no slippage recorded")),
+        "average_slippage": _slippage_metric(rows),
         "bar_events": (
             _metric(bars, "recorded bar events", bars) if bars
             else _missing("no bar events recorded, so bar timing and per-bar signals can't be checked")),
